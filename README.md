@@ -158,27 +158,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ---
 
-## Project Structure
-
-```text
-iris/
-├── Cargo.toml               # Package metadata and dependencies
-├── Cargo.lock
-├── LICENSE
-├── README.md
-├── build.rs                 # Builds and links the bundled C standard library
-├── images/
-│   └── IrisBnr.png          # README banner
-└── src/
-│   ├── bin/
-│   │   └── iris.rs          # CLI
-│   ├── builder/             # Paper IR, memory synthesis, LLVM and optional MLIR
-│   ├── data/                # Bytecode and archive serialization
-│   ├── iris_std/            # C standard library and Rust FFI declarations
-│   ├── lib.rs               # Library root
-│   └── vm/                  # Bytecode VM, CPU/GPU execution, Vulkan support
-```
-
 ---
 
 ## Contributing
