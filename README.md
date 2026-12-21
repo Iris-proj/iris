@@ -65,8 +65,8 @@ flowchart TD
 ### Building from Source
 
 ```bash
-git clone https://github.com/Iris-proj/iris-runtime.git
-cd iris-runtime
+git clone https://github.com/Iris-proj/iris.git
+cd iris
 cargo build --release
 ```
 
@@ -77,56 +77,16 @@ The compiled CLI binary will be available at `target/release/iris`.
 ## Command Line Interface (CLI)
 
 ```bash
-Iris CLI
+Iris v0.2.2
 Usage: iris <command> [<args>]
 
 Commands:
   build    compile Iris program to native targets
   run      execute Iris program
+  lang     manage custom language frontends
+  
+Run 'iris --help' for full details.
 ```
-
-### Running Programs
-
-Execute an Iris program on any target using `iris run`:
-
-```bash
-# Run on the default Native JIT / AOT engine
-iris run app.paper --target native -O 3
-
-# Run inside the Iris Virtual Machine interpreter
-iris run app.paper --target vm
-
-# Run with LLVM CPU JIT
-iris run app.paper --target cpu -O 2
-
-# Execute on GPU via Vulkan compute
-iris run app.paper --target gpu
-
-# Run a compiled bytecode file (.ic)
-iris run bytecode.ic
-```
-
-### Compiling Ahead-of-Time (AOT)
-
-Generate standalone executables, object files, or LLVM IR using `iris build`:
-
-
-```bash
-# Build standalone binary executable
-iris build app.paper -o my_app --emit exe -O 3
-
-# Generate relocatable object file
-iris build app.paper -o my_app.o --emit obj
-
-# Emit target assembly or LLVM IR
-iris build app.paper --emit asm -o my_app.s
-iris build app.paper --emit ll  -o my_app.ll
-
-# Cross-compilation target specification
-iris build app.paper --target-triple x86_64-unknown-linux-gnu --cpu skylake -O 3
-```
-And! Build best of Iris using `--pure`.
-
 ---
 
 ## Rust API Usage
@@ -155,20 +115,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
-
----
-
----
-
-## Contributing
-
-Contributions are welcome! Please feel free to open issues or submit pull requests.
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add some amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
 
 ---
 
