@@ -3,7 +3,7 @@
 **Iris** is a multi-tier runtime engine, ahead-of-time (AOT) compiler, and virtual machine written in Rust. Designed around a "write once, run anywhere" philosophy, Iris enables language designers and systems developers to target diverse execution backends—from bytecode interpreters to CPU JIT, native binary generation, and hardware GPU compute—using a unified intermediate representation (IR).
 
 <p align="center">
-  <img width="350" alt="IrisCore logo, IVM and IFB" src="images/IrisBnr.png" />
+  <img width="525" height="175" alt="The Iris Runtime Environment" src="images/IrisBnr.png" />
 </p>
 
 ---
