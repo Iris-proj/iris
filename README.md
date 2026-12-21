@@ -89,7 +89,7 @@ Commands:
 
 Execute an Iris program on any target using `iris run`:
 
-```py
+```bash
 # Run on the default Native JIT / AOT engine
 iris run app.paper --target native -O 3
 
@@ -111,7 +111,7 @@ iris run bytecode.ic
 Generate standalone executables, object files, or LLVM IR using `iris build`:
 
 
-```py
+```bash
 # Build standalone binary executable
 iris build app.paper -o my_app --emit exe -O 3
 
@@ -160,31 +160,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Project Structure
 
-```py
-iris-runtime/
-├── Cargo.toml               # Package dependencies (inkwell, ash, serde, bincode, etc.)
-├── src/
-│   ├── lib.rs               # Library root export (vm, data, builder)
+```text
+iris/
+├── Cargo.toml               # Package metadata and dependencies
+├── Cargo.lock
+├── LICENSE
+├── README.md
+├── build.rs                 # Builds and links the bundled C standard library
+├── images/
+│   └── IrisBnr.png          # README banner
+└── src/
 │   ├── bin/
-│   │   └── iris.rs          # CLI binary implementation (build and run commands)
-│   ├── builder/             # IR building, LLVM codegen, and Paper constructs
-│   │   ├── compiler.rs      # Runtime function compiler (LLVM JIT)
-│   │   ├── native.rs        # AOT native compiler & linkers
-│   │   ├── paper.rs         # Paper IR definition & execution targets
-│   │   ├── part.rs          # Atomic operations, instructions, structs
-│   │   └── mlir_compiler.rs # Optional MLIR backend integration
-│   ├── vm/                  # Virtual machine core
-│   │   ├── engine.rs        # IrisEngine stack interpreter & call frames
-│   │   ├── opcode.rs        # Complete opcode definition set
-│   │   ├── chunk.rs         # Bytecode chunks and constant pool
-│   │   ├── object.rs        # Classes, instances, and closures
-│   │   ├── value.rs         # Dynamic Value enum representation
-│   │   ├── gpu.rs           # GPU device abstractions & thread scheduling
-│   │   └── vulkan.rs        # Ash Vulkan compute shader context
-│   └── data/                # Persistence & serialization
-│       ├── bytecode.rs      # Bincode encoding/decoding for functions
-│       └── archive.rs       # Zip archive packager for Iris files
-└── tests/                   # Integration, performance, and unit test suites
+│   │   └── iris.rs          # CLI
+│   ├── builder/             # Paper IR, memory synthesis, LLVM and optional MLIR
+│   ├── data/                # Bytecode and archive serialization
+│   ├── iris_std/            # C standard library and Rust FFI declarations
+│   ├── lib.rs               # Library root
+│   └── vm/                  # Bytecode VM, CPU/GPU execution, Vulkan support
 ```
 
 ---
