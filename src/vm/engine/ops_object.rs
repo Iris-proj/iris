@@ -1,0 +1,774 @@
+use super::*;
+
+impl IrisEngine {
+    pub(super) fn handle_call_dynamic_method(&mut self) -> Result<(), EngineError> {
+        let arg_count = self.read_byte()? as usize;
+        let method_name = self.pop_stack()?;
+        let instance = self.peek_stack(arg_count)?.clone();
+
+        if let Value::Str(name) = method_name {
+            if let Value::Object(obj) = instance {
+                if let Some(method_index) = obj.class.properties.get(name.as_ref()) {
+                    self.handle_invoke_method(*method_index, arg_count)
+                } else {
+                    Err(EngineError::MethodNotFound(0))
+                }
+            } else {
+                Err(EngineError::NonObjectValue)
+            }
+        } else {
+            Err(EngineError::TypeMismatch("Method name must be a string".to_string()))
+        }
+    }
+
+    pub(super) fn handle_initialize_class(&mut self) -> Result<(), EngineError> {
+
+        Ok(())
+    }
+
+    pub(super) fn handle_check_cast_object(&mut self) -> Result<(), EngineError> {
+        let class_val = self.pop_stack()?;
+        let instance_val = self.peek_stack(0)?;
+        if let (Value::Class(class), Value::Object(instance)) = (class_val, instance_val) {
+            if instance.class.type_id == class.type_id {
+                Ok(())
+            } else {
+                Err(EngineError::TypeMismatch("Invalid cast".to_string()))
+            }
+        } else {
+            Err(EngineError::TypeMismatch("Invalid types for cast".to_string()))
+        }
+    }
+
+    pub(super) fn handle_instance_of_check(&mut self) -> Result<(), EngineError> {
+        let class_val = self.pop_stack()?;
+        let instance_val = self.pop_stack()?;
+        if let (Value::Class(class), Value::Object(instance)) = (class_val, instance_val) {
+            let mut current_class = Some(instance.class.clone());
+            let mut is_instance = false;
+            while let Some(c) = current_class {
+                if c.type_id == class.type_id {
+                    is_instance = true;
+                    break;
+                }
+                current_class = c.superclass.clone();
+            }
+            self.stack.push(Value::Bool(is_instance));
+        } else {
+            self.stack.push(Value::Bool(false));
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_load_method_handle(&mut self) -> Result<(), EngineError> {
+        let method_index = self.read_u16()? as usize;
+        let instance = self.pop_stack()?;
+        if let Value::Object(obj) = instance {
+            if let Some(method) = obj.class.find_method(method_index) {
+                self.stack.push(Value::Function(method));
+                Ok(())
+            } else {
+                Err(EngineError::MethodNotFound(method_index))
+            }
+        } else {
+            Err(EngineError::NonObjectValue)
+        }
+    }
+
+    pub(super) fn handle_bind_method_handle(&mut self) -> Result<(), EngineError> {
+
+        Ok(())
+    }
+
+    pub(super) fn handle_get_virtual_table(&mut self) -> Result<(), EngineError> {
+
+        Err(EngineError::InvalidOperand("GetVirtualTable is not supported".to_string()))
+    }
+
+    pub(super) fn handle_set_virtual_table(&mut self) -> Result<(), EngineError> {
+
+        Err(EngineError::InvalidOperand("SetVirtualTable is not supported".to_string()))
+    }
+
+    pub(super) fn handle_allocate_object(&mut self) -> Result<(), EngineError> {
+
+        Err(EngineError::InvalidOperand("AllocateObject is not supported, use CreateNewInstance".to_string()))
+    }
+
+    pub(super) fn handle_free_object(&mut self) -> Result<(), EngineError> {
+
+        let _ = self.pop_stack()?;
+        Ok(())
+    }
+
+
+    pub(super) fn handle_get_array_length(&mut self) -> Result<(), EngineError> {
+        let array_val = self.pop_stack()?;
+        if let Value::Array(arr) = array_val {
+            self.stack.push(Value::I64(arr.borrow().len() as i64));
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("Expected an array to get length".to_string()))
+        }
+    }
+
+    pub(super) fn handle_resize_array(&mut self) -> Result<(), EngineError> {
+        let size_val = self.pop_stack()?;
+        let array_val = self.pop_stack()?;
+        if let (Value::Array(arr), Value::I64(size)) = (array_val, size_val) {
+            arr.borrow_mut().resize(size as usize, Value::Null);
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("Expected an array and an integer size for resize".to_string()))
+        }
+    }
+
+    pub(super) fn handle_get_array_index_float32(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::InvalidOperand("GetArrayIndexFloat32 is not supported".to_string()))
+    }
+
+    pub(super) fn handle_set_array_index_float32(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::InvalidOperand("SetArrayIndexFloat32 is not supported".to_string()))
+    }
+
+    pub(super) fn handle_get_array_index_fast_int32(&mut self) -> Result<(), EngineError> {
+        self.handle_get_array_index()
+    }
+
+    pub(super) fn handle_set_array_index_fast_int32(&mut self) -> Result<(), EngineError> {
+        self.handle_set_array_index()
+    }
+
+    pub(super) fn handle_map_contains_key(&mut self) -> Result<(), EngineError> {
+        let key_val = self.pop_stack()?;
+        let map_val = self.pop_stack()?;
+        if let (Value::Map(map), Value::Str(key)) = (map_val, key_val) {
+            self.stack.push(Value::Bool(map.borrow().contains_key(&key)));
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("Expected a map and a string key for contains key".to_string()))
+        }
+    }
+
+    pub(super) fn handle_map_remove_key(&mut self) -> Result<(), EngineError> {
+        let key_val = self.pop_stack()?;
+        let map_val = self.pop_stack()?;
+        if let (Value::Map(map), Value::Str(key)) = (map_val, key_val) {
+            let removed_val = map.borrow_mut().remove(&key).unwrap_or(Value::Null);
+            self.stack.push(removed_val);
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("Expected a map and a string key for remove key".to_string()))
+        }
+    }
+
+    pub(super) fn handle_map_get_or_default_value(&mut self) -> Result<(), EngineError> {
+        let default_val = self.pop_stack()?;
+        let key_val = self.pop_stack()?;
+        let map_val = self.pop_stack()?;
+        if let (Value::Map(map), Value::Str(key)) = (map_val, key_val) {
+            let value = map.borrow().get(&key).cloned().unwrap_or(default_val);
+            self.stack.push(value);
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("Expected a map, a string key and a default value for get or default".to_string()))
+        }
+    }
+
+    pub(super) fn handle_spawn_detached(&mut self) -> Result<(), EngineError> {
+        let const_idx = self.read_u16()? as usize;
+        let name_val = self.current_frame()?.function.constants.get(const_idx).cloned();
+        if let Some(Value::Str(name)) = name_val {
+            let paper_opt = crate::vm::pool::get_global_paper(&name)
+                .or_else(|| self.papers.get(name.as_str()).cloned());
+            if let Some(paper) = paper_opt {
+                crate::vm::pool::IrisThreadPool::global().spawn(move || {
+                    let mut vm = IrisEngine::new();
+                    let _ = paper.run_vm(&mut vm);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_atomic_add_int32(&mut self) -> Result<(), EngineError> {
+        let b = self.pop_stack()?;
+        let a = self.pop_stack()?;
+        if let (Value::I32(a_val), Value::I32(b_val)) = (a, b) {
+            self.stack.push(Value::I32(a_val.wrapping_add(b_val)));
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("Expected two I32 values for atomic add".to_string()))
+        }
+    }
+
+    pub(super) fn handle_atomic_subtract_int32(&mut self) -> Result<(), EngineError> {
+        let b = self.pop_stack()?;
+        let a = self.pop_stack()?;
+        if let (Value::I32(a_val), Value::I32(b_val)) = (a, b) {
+            self.stack.push(Value::I32(a_val.wrapping_sub(b_val)));
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("Expected two I32 values for atomic subtract".to_string()))
+        }
+    }
+
+    pub(super) fn handle_atomic_compare_and_swap_int32(&mut self) -> Result<(), EngineError> {
+        let expected = self.pop_stack()?;
+        let new_val = self.pop_stack()?;
+        let val = self.pop_stack()?;
+        if let (Value::I32(val), Value::I32(expected), Value::I32(new_val)) = (val, expected, new_val) {
+            if val == expected {
+                self.stack.push(Value::I32(new_val));
+            } else {
+                self.stack.push(Value::I32(val));
+            }
+            self.stack.push(Value::Bool(val == expected));
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("Expected three I32 values for atomic compare and swap".to_string()))
+        }
+    }
+
+    pub(super) fn handle_enter_monitor(&mut self) -> Result<(), EngineError> {
+
+        Ok(())
+    }
+
+    pub(super) fn handle_exit_monitor(&mut self) -> Result<(), EngineError> {
+
+        Ok(())
+    }
+
+    pub(super) fn handle_yield_current_thread(&mut self) -> Result<(), EngineError> {
+
+        std::thread::yield_now();
+        Ok(())
+    }
+
+    pub(super) fn handle_call_with_inline_cache(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::InvalidOperand("CallWithInlineCache is not implemented".to_string()))
+    }
+
+    pub(super) fn handle_call_with_inline_cache_inline(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::InvalidOperand("CallWithInlineCacheInline is not implemented".to_string()))
+    }
+
+    pub(super) fn handle_get_property_with_inline_cache(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::InvalidOperand("GetPropertyWithInlineCache is not implemented".to_string()))
+    }
+
+    pub(super) fn handle_get_property_with_inline_cache_inline(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::InvalidOperand("GetPropertyWithInlineCacheInline is not implemented".to_string()))
+    }
+
+    pub(super) fn handle_set_property_with_inline_cache(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::InvalidOperand("SetPropertyWithInlineCache is not implemented".to_string()))
+    }
+
+    pub(super) fn handle_load_method_inline_cache(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::InvalidOperand("LoadMethodInlineCache is not implemented".to_string()))
+    }
+
+    pub(super) fn handle_megamorphic_method_call(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::InvalidOperand("MegamorphicMethodCall is not implemented".to_string()))
+    }
+
+        #[allow(dead_code)]
+
+    pub(super) fn handle_invoke_method(&mut self, method_index: usize, arg_count: usize) -> Result<(), EngineError> {
+        let _instance_index = self.stack.len() - 1 - arg_count;
+        let instance_value = self.peek_stack(arg_count)?.clone();
+
+        match instance_value {
+            Value::Object(instance_rc) => {
+                if let Some(method) = instance_rc.get_method(method_index) {
+                    match method.kind {
+                        crate::vm::function::FunctionKind::Paper => {
+
+                        }
+                        crate::vm::function::FunctionKind::Native => {
+                            unsafe {
+                                method.native.unwrap()(self as *mut IrisEngine);
+                            }
+                        }
+                        crate::vm::function::FunctionKind::Bytecode => {
+                            self.push_frame(method, arg_count)?;
+                        }
+                    }
+                } else {
+                    return Err(EngineError::MethodNotFound(method_index));
+                }
+            }
+            _ => return Err(EngineError::NonObjectValue),
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_get_local_variable(&mut self, slot: usize) -> Result<(), EngineError> {
+        let stack_base = self.current_frame()?.stack_base;
+        let idx = stack_base + slot;
+        if idx >= self.stack.len() {
+            self.stack.resize(idx + 1, Value::Null);
+        }
+        let value = self.stack[idx].clone();
+        self.stack.push(value);
+        Ok(())
+    }
+
+    pub(super) fn handle_set_local_variable(&mut self, slot: usize) -> Result<(), EngineError> {
+        let value = self.pop_stack()?;
+        let stack_base = self.current_frame()?.stack_base;
+        let idx = stack_base + slot;
+        if idx >= self.stack.len() {
+            self.stack.resize(idx + 1, Value::Null);
+        }
+        self.stack[idx] = value;
+        Ok(())
+    }
+
+    pub(super) fn handle_get_global_variable(&mut self, slot: usize) -> Result<(), EngineError> {
+        if slot >= self.globals.len() {
+            return Err(EngineError::UndefinedVariable(format!("Global variable at slot {} not found", slot)));
+        }
+        let value = self.globals[slot].clone();
+        self.stack.push(value);
+        Ok(())
+    }
+
+    pub(super) fn handle_define_global_variable(&mut self, slot: usize) -> Result<(), EngineError> {
+        let value = self.pop_stack()?;
+        if slot >= self.globals.len() {
+            self.globals.resize(slot + 1, Value::Null);
+        }
+        self.globals[slot] = value;
+        Ok(())
+    }
+
+    pub(super) fn handle_set_global_variable(&mut self, slot: usize) -> Result<(), EngineError> {
+        let value = self.peek_stack(0)?.clone();
+        if slot >= self.globals.len() {
+            return Err(EngineError::UndefinedVariable(format!("Global variable at slot {} not found for setting", slot)));
+        }
+        self.globals[slot] = value;
+        Ok(())
+    }
+
+    pub(super) fn handle_get_object_property(&mut self, index: usize) -> Result<(), EngineError> {
+        let instance = self.pop_stack()?;
+        match instance {
+            Value::Object(obj) => {
+                if let Some(value) = obj.get_field(index) {
+                    self.stack.push(value.clone());
+                } else {
+                    return Err(EngineError::UndefinedProperty(index));
+                }
+            }
+            _ => return Err(EngineError::NonObjectValue),
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_set_object_property(&mut self, index: usize) -> Result<(), EngineError> {
+        let value = self.pop_stack()?;
+        let instance_val = self.pop_stack()?;
+        match instance_val {
+            Value::Object(mut obj) => {
+                Rc::get_mut(&mut obj).ok_or(EngineError::InvalidOperand("Could not get mutable reference to object".to_string()))?.set_field(index, value);
+            }
+            _ => return Err(EngineError::NonObjectValue),
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_create_new_instance(&mut self) -> Result<(), EngineError> {
+        let class_val = self.pop_stack()?;
+        match class_val {
+            Value::Class(class_rc) => {
+                let instance = Instance::new(class_rc.clone());
+                self.stack.push(Value::Object(Rc::new(instance)));
+            }
+            _ => return Err(EngineError::NonClassValue),
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_get_super_class_method(&mut self, index: usize) -> Result<(), EngineError> {
+        let superclass_val = self.pop_stack()?;
+        let instance_val = self.pop_stack()?;
+
+        match (superclass_val, instance_val) {
+            (Value::Class(superclass_rc), Value::Object(_instance_rc)) => {
+                if let Some(method) = superclass_rc.find_method(index) {
+                    self.stack.push(Value::Function(method));
+                } else {
+                    return Err(EngineError::MethodNotFound(index));
+                }
+            }
+            _ => return Err(EngineError::TypeMismatch("GetSuper expects a Class and an Object on the stack.".to_string())),
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_define_class(&mut self, name_index: usize) -> Result<(), EngineError> {
+        let name = match self.current_frame()?.function.constants().get(name_index).ok_or(EngineError::InvalidOperand("Class name constant not found".to_string()))? {
+            Value::Str(s) => s.clone(),
+            _ => return Err(EngineError::TypeMismatch("Class name is not a string".to_string())),
+        };
+        let class = Rc::new(Class::new(name.clone().to_string(), 0, None));
+        self.stack.push(Value::Class(class));
+        Ok(())
+    }
+
+    pub(super) fn handle_create_new_array(&mut self, num_elements: usize) -> Result<(), EngineError> {
+        if self.stack.len() < num_elements {
+            return Err(EngineError::StackUnderflow);
+        }
+        let elements: Vec<Value> = self.stack.drain(self.stack.len() - num_elements..).collect();
+        self.stack.push(Value::Array(Rc::new(RefCell::new(elements))));
+        Ok(())
+    }
+
+    pub(super) fn handle_get_array_index(&mut self) -> Result<(), EngineError> {
+        let index_val = self.pop_stack()?;
+        let array_val = self.pop_stack()?;
+
+        match (array_val, index_val) {
+            (Value::Array(arr), Value::I64(idx)) => {
+                let array = arr.borrow();
+                let u_idx = idx as usize;
+                if u_idx >= array.len() {
+                    return Err(EngineError::IndexOutOfBounds);
+                }
+                self.stack.push(array[u_idx].clone());
+            }
+            _ => return Err(EngineError::TypeMismatch("GetIndex requires an array and an integer index.".to_string())),
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_set_array_index(&mut self) -> Result<(), EngineError> {
+        let value = self.pop_stack()?;
+        let index_val = self.pop_stack()?;
+        let array_val = self.pop_stack()?;
+
+        match (array_val, index_val) {
+            (Value::Array(arr), Value::I64(idx)) => {
+                let mut array = arr.borrow_mut();
+                let u_idx = idx as usize;
+                if u_idx >= array.len() {
+                    array.resize(u_idx + 1, Value::Null);
+                }
+                array[u_idx] = value;
+            }
+            _ => return Err(EngineError::TypeMismatch("SetIndex requires an array and an integer index.".to_string())),
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_create_new_map(&mut self, num_entries: usize) -> Result<(), EngineError> {
+        if self.stack.len() < num_entries * 2 {
+            return Err(EngineError::StackUnderflow);
+        }
+        let mut map = HashMap::with_capacity(num_entries);
+        for _ in 0..num_entries {
+            let value = self.pop_stack()?;
+            let key_val = self.pop_stack()?;
+            if let Value::Str(key) = key_val {
+                map.insert(key, value);
+            } else {
+                return Err(EngineError::NonStringKey);
+            }
+        }
+        self.stack.push(Value::Map(Rc::new(RefCell::new(map))));
+        Ok(())
+    }
+
+    pub(super) fn handle_get_object_field(&mut self, name_index: usize) -> Result<(), EngineError> {
+        let name = match self.current_frame()?.function.constants().get(name_index).ok_or(EngineError::InvalidOperand("Field name constant not found".to_string()))? {
+            Value::Str(s) => s.clone(),
+            _ => return Err(EngineError::TypeMismatch("Field name is not a string".to_string())),
+        };
+        let map_val = self.pop_stack()?;
+        match map_val {
+            Value::Map(map_rc) => {
+                let map = map_rc.borrow();
+                let value = map.get(&name.to_string()).cloned().unwrap_or(Value::Null);
+                self.stack.push(value);
+            }
+            _ => return Err(EngineError::TypeMismatch("GetField can only operate on maps.".to_string())),
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_set_object_field(&mut self, name_index: usize) -> Result<(), EngineError> {
+        let name = match self.current_frame()?.function.constants().get(name_index).ok_or(EngineError::InvalidOperand("Field name constant not found".to_string()))? {
+            Value::Str(s) => s.clone(),
+            _ => return Err(EngineError::TypeMismatch("Field name is not a string".to_string())),
+        };
+        let value = self.pop_stack()?;
+        let map_val = self.pop_stack()?;
+
+        match map_val {
+            Value::Map(map_rc) => {
+                map_rc.borrow_mut().insert(name, value);
+            }
+            _ => return Err(EngineError::TypeMismatch("SetField can only operate on maps.".to_string())),
+        }
+        Ok(())
+    }
+
+
+    pub(super) fn handle_alloc_stack_struct(&mut self) -> Result<(), EngineError> {
+        let size = self.read_u16()? as usize;
+        self.stack.push(Value::RawMemory(Rc::new(RefCell::new(vec![0u8; size.max(16)]))));
+        Ok(())
+    }
+
+    pub(super) fn handle_alloc_struct(&mut self) -> Result<(), EngineError> {
+        let size = self.read_u16()? as usize;
+        self.stack.push(Value::RawMemory(Rc::new(RefCell::new(vec![0u8; size.max(16)]))));
+        Ok(())
+    }
+
+    pub(super) fn handle_get_struct_field(&mut self) -> Result<(), EngineError> {
+        let offset = self.read_u16()? as usize;
+        let size_code = self.read_byte()?;
+        let target = self.pop_stack()?;
+        if let Value::RawMemory(mem) = target {
+            let bytes = mem.borrow();
+            match size_code {
+                8 => {
+                    let v = bytes.get(offset).copied().unwrap_or(0);
+                    self.stack.push(Value::I8(v as i8));
+                }
+                16 => {
+                    let slice = bytes.get(offset..offset + 2).unwrap_or(&[0, 0]);
+                    let v = i16::from_le_bytes(slice.try_into().unwrap());
+                    self.stack.push(Value::I16(v));
+                }
+                32 => {
+                    let slice = bytes.get(offset..offset + 4).unwrap_or(&[0, 0, 0, 0]);
+                    let v = i32::from_le_bytes(slice.try_into().unwrap());
+                    self.stack.push(Value::I32(v));
+                }
+                64 => {
+                    let slice = bytes.get(offset..offset + 8).unwrap_or(&[0, 0, 0, 0, 0, 0, 0, 0]);
+                    let v = i64::from_le_bytes(slice.try_into().unwrap());
+                    self.stack.push(Value::I64(v));
+                }
+                _ => self.stack.push(Value::I32(0)),
+            }
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("GetStructField expected RawMemory".into()))
+        }
+    }
+
+    pub(super) fn handle_set_struct_field(&mut self) -> Result<(), EngineError> {
+        let offset = self.read_u16()? as usize;
+        let size_code = self.read_byte()?;
+        let val = self.pop_stack()?;
+        let target = self.peek_stack(0)?.clone();
+        if let Value::RawMemory(mem) = target {
+            let mut bytes = mem.borrow_mut();
+            let sz = (size_code as usize / 8).max(1);
+            if bytes.len() < offset + sz {
+                bytes.resize(offset + sz, 0);
+            }
+            match val {
+                Value::I8(v) => bytes[offset] = v as u8,
+                Value::I16(v) => bytes[offset..offset + 2].copy_from_slice(&v.to_le_bytes()),
+                Value::I32(v) => bytes[offset..offset + 4].copy_from_slice(&v.to_le_bytes()),
+                Value::I64(v) => bytes[offset..offset + 8].copy_from_slice(&v.to_le_bytes()),
+                Value::F32(v) => bytes[offset..offset + 4].copy_from_slice(&v.to_le_bytes()),
+                Value::F64(v) => bytes[offset..offset + 8].copy_from_slice(&v.to_le_bytes()),
+                _ => {}
+            }
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("SetStructField expected RawMemory".into()))
+        }
+    }
+
+    pub(super) fn handle_get_struct_field_ptr(&mut self) -> Result<(), EngineError> {
+        let offset = self.read_u16()? as usize;
+        self.stack.push(Value::Pointer(offset));
+        Ok(())
+    }
+
+    pub(super) fn handle_call_method(&mut self) -> Result<(), EngineError> {
+        let _method_index = self.read_u16()?;
+        Ok(())
+    }
+
+    pub(super) fn handle_alloc_raw(&mut self) -> Result<(), EngineError> {
+        let size = self.read_u16()? as usize;
+        self.stack.push(Value::RawMemory(Rc::new(RefCell::new(vec![0u8; size]))));
+        Ok(())
+    }
+
+    pub(super) fn handle_free_raw(&mut self) -> Result<(), EngineError> {
+        let _ = self.pop_stack()?;
+        Ok(())
+    }
+
+    pub(super) fn handle_load_ptr(&mut self) -> Result<(), EngineError> {
+        let size_code = self.read_byte()?;
+        let val1 = self.pop_stack()?;
+        if !self.stack.is_empty() && matches!(self.stack.last(), Some(Value::RawMemory(_))) {
+            let buf = self.pop_stack()?;
+            if let Value::RawMemory(mem) = buf {
+                let idx = match val1 {
+                    Value::I32(i) => i as usize,
+                    Value::I64(i) => i as usize,
+                    Value::U32(u) => u as usize,
+                    Value::U64(u) => u as usize,
+                    _ => 0,
+                };
+                let bytes = mem.borrow();
+                let sz = match size_code {
+                    8 => 1,
+                    16 => 2,
+                    32 => 4,
+                    _ => 8,
+                };
+                let offset = idx * sz;
+                if offset + sz <= bytes.len() {
+                    let slice = &bytes[offset..offset + sz];
+                    match size_code {
+                        8 => self.stack.push(Value::I8(slice[0] as i8)),
+                        16 => self.stack.push(Value::I16(i16::from_le_bytes(slice.try_into().unwrap()))),
+                        32 => self.stack.push(Value::I32(i32::from_le_bytes(slice.try_into().unwrap()))),
+                        _ => self.stack.push(Value::I64(i64::from_le_bytes(slice.try_into().unwrap()))),
+                    }
+                } else {
+                    self.stack.push(Value::I32(0));
+                }
+                return Ok(());
+            }
+        }
+        match val1 {
+            Value::Pointer(addr) => {
+                match size_code {
+                    32 => self.stack.push(Value::I32(addr as i32)),
+                    64 => self.stack.push(Value::I64(addr as i64)),
+                    _ => self.stack.push(Value::I32(0)),
+                }
+                Ok(())
+            }
+            Value::RawMemory(mem) => {
+                let bytes = mem.borrow();
+                match size_code {
+                    8 => self.stack.push(Value::I8(bytes.get(0).copied().unwrap_or(0) as i8)),
+                    16 => {
+                        let slice = bytes.get(0..2).unwrap_or(&[0, 0]);
+                        self.stack.push(Value::I16(i16::from_le_bytes(slice.try_into().unwrap())));
+                    }
+                    32 => {
+                        let slice = bytes.get(0..4).unwrap_or(&[0, 0, 0, 0]);
+                        self.stack.push(Value::I32(i32::from_le_bytes(slice.try_into().unwrap())));
+                    }
+                    _ => {
+                        let slice = bytes.get(0..8).unwrap_or(&[0, 0, 0, 0, 0, 0, 0, 0]);
+                        self.stack.push(Value::I64(i64::from_le_bytes(slice.try_into().unwrap())));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(EngineError::TypeMismatch("LoadPtr expected Pointer or RawMemory".into())),
+        }
+    }
+
+    pub(super) fn handle_store_ptr(&mut self) -> Result<(), EngineError> {
+        let size_code = self.read_byte()?;
+        let val = self.pop_stack()?;
+        let idx_or_ptr = self.pop_stack()?;
+        if !self.stack.is_empty() && matches!(self.stack.last(), Some(Value::RawMemory(_))) {
+            let buf = self.pop_stack()?;
+            if let Value::RawMemory(mem) = buf {
+                let idx = match idx_or_ptr {
+                    Value::I32(i) => i as usize,
+                    Value::I64(i) => i as usize,
+                    _ => 0,
+                };
+                let mut bytes = mem.borrow_mut();
+                let sz = match size_code {
+                    8 => 1,
+                    16 => 2,
+                    32 => 4,
+                    _ => 8,
+                };
+                let offset = idx * sz;
+                if bytes.len() < offset + sz {
+                    bytes.resize(offset + sz, 0);
+                }
+                match val {
+                    Value::I8(v) => bytes[offset] = v as u8,
+                    Value::I16(v) => bytes[offset..offset + 2].copy_from_slice(&v.to_le_bytes()),
+                    Value::I32(v) => bytes[offset..offset + 4].copy_from_slice(&v.to_le_bytes()),
+                    Value::I64(v) => bytes[offset..offset + 8].copy_from_slice(&v.to_le_bytes()),
+                    Value::F32(v) => bytes[offset..offset + 4].copy_from_slice(&v.to_le_bytes()),
+                    Value::F64(v) => bytes[offset..offset + 8].copy_from_slice(&v.to_le_bytes()),
+                    _ => {}
+                }
+                return Ok(());
+            }
+        }
+        if let Value::RawMemory(mem) = idx_or_ptr {
+            let mut bytes = mem.borrow_mut();
+            match val {
+                Value::I8(v) => {
+                    if bytes.is_empty() { bytes.push(v as u8); } else { bytes[0] = v as u8; }
+                }
+                Value::I16(v) => {
+                    if bytes.len() < 2 { bytes.resize(2, 0); }
+                    bytes[..2].copy_from_slice(&v.to_le_bytes());
+                }
+                Value::I32(v) => {
+                    if bytes.len() < 4 { bytes.resize(4, 0); }
+                    bytes[..4].copy_from_slice(&v.to_le_bytes());
+                }
+                Value::I64(v) => {
+                    if bytes.len() < 8 { bytes.resize(8, 0); }
+                    bytes[..8].copy_from_slice(&v.to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_offset_ptr(&mut self) -> Result<(), EngineError> {
+        let offset = self.read_i16()? as i64;
+        let ptr = self.pop_stack()?;
+        if let Value::Pointer(addr) = ptr {
+            self.stack.push(Value::Pointer((addr as i64 + offset) as usize));
+            Ok(())
+        } else {
+            Err(EngineError::TypeMismatch("OffsetPtr expected Pointer".into()))
+        }
+    }
+
+    pub(super) fn handle_kernel_launch(&mut self) -> Result<(), EngineError> {
+        let _kernel_idx = self.read_u16()?;
+        Ok(())
+    }
+
+    pub(super) fn handle_device_memory_alloc(&mut self) -> Result<(), EngineError> {
+        let size = self.read_u16()? as usize;
+        self.stack.push(Value::RawMemory(Rc::new(RefCell::new(vec![0u8; size]))));
+        Ok(())
+    }
+
+    pub(super) fn handle_copy_to_device(&mut self) -> Result<(), EngineError> {
+        let _buf_idx = self.read_u16()?;
+        Ok(())
+    }
+
+    pub(super) fn handle_copy_from_device(&mut self) -> Result<(), EngineError> {
+        let _buf_idx = self.read_u16()?;
+        Ok(())
+    }
+
+}
