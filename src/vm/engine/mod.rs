@@ -90,6 +90,8 @@ pub struct IrisEngine {
     pub papers: std::collections::HashMap<String, crate::builder::paper::Paper>,
     pub data_stacks: [Vec<u8>; 4],
     pub data_stack_cursors: [usize; 4],
+    pub freed_ptrs: std::collections::HashSet<usize>,
+    pub shared_buffers: Vec<std::sync::Arc<Vec<u8>>>,
 }
 
 struct CallFrame {
@@ -132,6 +134,8 @@ impl IrisEngine {
                 vec![0u8; 65536],
             ],
             data_stack_cursors: [0, 0, 0, 0],
+            freed_ptrs: std::collections::HashSet::new(),
+            shared_buffers: Vec::new(),
         }
     }
 
@@ -156,6 +160,33 @@ impl IrisEngine {
         }
         self.data_stack_cursors[idx] = next;
         unsafe { self.data_stacks[idx].as_mut_ptr().add(aligned) }
+    }
+
+    pub fn is_valid_data_stack_ptr(&self, addr: usize, size: usize) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        for i in 0..4 {
+            let base = self.data_stacks[i].as_ptr() as usize;
+            let end = base + self.data_stack_cursors[i];
+            if addr >= base && addr.saturating_add(size) <= end {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn check_not_freed(&self, addr: usize) -> Result<(), EngineError> {
+        #[cfg(debug_assertions)]
+        if self.freed_ptrs.contains(&addr) {
+            return Err(EngineError::InvalidOperand(format!(
+                "Use-after-free detected on pointer 0x{:x}",
+                addr
+            )));
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = addr;
+        Ok(())
     }
 
     pub fn register_paper(&mut self, paper: crate::builder::paper::Paper) -> &mut Self {

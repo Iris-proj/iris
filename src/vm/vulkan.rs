@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use ash::vk;
 use std::ffi::CStr;
 use std::process::Command;
@@ -16,6 +17,7 @@ pub struct VulkanContext {
     pub queue_family_index: u32,
     pub device_name: String,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
+    buffer_pool: HashMap<vk::DeviceSize, Vec<(vk::Buffer, vk::DeviceMemory)>>,
 }
 
 impl VulkanContext {
@@ -104,7 +106,27 @@ impl VulkanContext {
             queue_family_index,
             device_name,
             memory_properties,
+            buffer_pool: HashMap::new(),
         })
+    }
+
+    pub fn acquire_storage_buffer(&mut self, size: vk::DeviceSize) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
+        let bucket = size.max(64).next_power_of_two();
+        if let Some(list) = self.buffer_pool.get_mut(&bucket) {
+            if let Some(pair) = list.pop() {
+                return Ok(pair);
+            }
+        }
+        self.create_buffer(
+            bucket,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+    }
+
+    pub fn release_storage_buffer(&mut self, size: vk::DeviceSize, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+        let bucket = size.max(64).next_power_of_two();
+        self.buffer_pool.entry(bucket).or_default().push((buffer, memory));
     }
 
     pub fn find_memory_type(&self, type_filter: u32, properties: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -176,11 +198,7 @@ impl VulkanContext {
         };
 
         let buffer_size = 4096 as vk::DeviceSize;
-        let (out_buffer, out_memory) = self.create_buffer(
-            buffer_size,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
+        let (out_buffer, out_memory) = self.acquire_storage_buffer(buffer_size)?;
 
         unsafe {
             let data_ptr = self
@@ -350,9 +368,8 @@ impl VulkanContext {
             self.device.destroy_pipeline_layout(pipeline_layout, None);
             self.device.destroy_descriptor_set_layout(desc_layout, None);
             self.device.destroy_shader_module(shader_module, None);
-            self.device.destroy_buffer(out_buffer, None);
-            self.device.free_memory(out_memory, None);
         }
+        self.release_storage_buffer(buffer_size, out_buffer, out_memory);
 
         let total_threads = (grid_dim.0.max(1) * grid_dim.1.max(1) * grid_dim.2.max(1) * block_dim.0.max(1) * block_dim.1.max(1) * block_dim.2.max(1)) as usize;
         Ok(GpuExecutionResult {
@@ -367,13 +384,41 @@ impl VulkanContext {
 impl Drop for VulkanContext {
     fn drop(&mut self) {
         unsafe {
+            for (_, list) in self.buffer_pool.drain() {
+                for (buf, mem) in list {
+                    self.device.destroy_buffer(buf, None);
+                    self.device.free_memory(mem, None);
+                }
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
     }
 }
 
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 fn compile_glsl_to_spirv(glsl: &str) -> Result<Vec<u32>, String> {
+    let hash = fnv1a_hash(glsl.as_bytes());
+    let cache_dir = std::env::temp_dir().join("iris_spirv_cache");
+    let cache_path = cache_dir.join(format!("{:016x}.spv", hash));
+    if let Ok(cached) = std::fs::read(&cache_path) {
+        if cached.len() % 4 == 0 && !cached.is_empty() {
+            let mut spirv = Vec::with_capacity(cached.len() / 4);
+            for chunk in cached.chunks_exact(4) {
+                spirv.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            return Ok(spirv);
+        }
+    }
+
     let mut child = Command::new("glslc")
         .args(["-fshader-stage=compute", "-o", "-", "-"])
         .stdin(std::process::Stdio::piped())
@@ -404,6 +449,9 @@ fn compile_glsl_to_spirv(glsl: &str) -> Result<Vec<u32>, String> {
     if bytes.len() % 4 != 0 {
         return Err("glslc output is not aligned to 4 bytes".to_string());
     }
+
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let _ = std::fs::write(&cache_path, &bytes);
 
     let mut spirv = Vec::with_capacity(bytes.len() / 4);
     for chunk in bytes.chunks_exact(4) {

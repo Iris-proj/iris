@@ -155,11 +155,14 @@ impl GpuDevice {
                     self.device_alloc(name.clone(), *size as usize);
                 }
                 Part::CopyToDevice(name) => {
-
-                    let _ = self.device_memory.contains_key(name);
+                    if !self.device_memory.contains_key(name) {
+                        return Err(format!("CopyToDevice: GPU device memory '{}' not allocated", name));
+                    }
                 }
                 Part::CopyFromDevice(name) => {
-                    let _ = self.device_memory.contains_key(name);
+                    if !self.device_memory.contains_key(name) {
+                        return Err(format!("CopyFromDevice: GPU device memory '{}' not allocated", name));
+                    }
                 }
                 Part::KernelLaunch {
                     grid_dim,
@@ -807,6 +810,27 @@ impl GpuDevice {
                 Part::DeviceHeapAlloc { bytes } => {
                     let mem = Rc::new(RefCell::new(vec![0u8; *bytes]));
                     stack.push(Value::RawMemory(mem));
+                }
+                Part::RegionEnter(_) | Part::RegionExit(_) | Part::AtomicFence(_) => {}
+                Part::RegionAlloc { size, .. } => {
+                    let mem = Rc::new(RefCell::new(vec![0u8; (*size as usize).max(16)]));
+                    stack.push(Value::RawMemory(mem));
+                }
+                Part::OwnAlloc { .. } | Part::OwnReuse => {
+                    let mem = Rc::new(RefCell::new(vec![0u8; 64]));
+                    stack.push(Value::RawMemory(mem));
+                }
+                Part::OwnDup | Part::WeakRef => {
+                    if let Some(v) = stack.last().cloned() {
+                        stack.push(v);
+                    }
+                }
+                Part::OwnDrop => {
+                    let _ = stack.pop();
+                }
+                Part::WeakLoad => {}
+                Part::AtomicLoad { .. } | Part::AtomicStore { .. } => {
+                    return Err("AtomicLoad/AtomicStore are not supported in GPU software fallback".to_string());
                 }
                 _ => {}
             }

@@ -32,6 +32,26 @@ pub enum ExecutionResult {
     Native { exit_code: i32, stdout: String },
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InlineHint {
+    #[default]
+    Default,
+    AlwaysInline,
+    NeverInline,
+    Cold,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct MemMeta {
+    pub local_name: String,
+    pub noalias: bool,
+    pub readonly: bool,
+    pub nonnull: bool,
+    pub align: u16,
+    pub bounds_proven: bool,
+    pub dereferenceable_bytes: Option<u64>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Paper {
     pub name: String,
@@ -39,6 +59,10 @@ pub struct Paper {
     pub parts: Vec<Part>,
     pub locals: Vec<Local>,
     pub stack_size: usize,
+    #[serde(default)]
+    pub mem_meta: Vec<MemMeta>,
+    #[serde(default)]
+    pub inline_hint: InlineHint,
 }
 
 impl Paper {
@@ -53,7 +77,19 @@ impl Paper {
             parts,
             locals: Vec::new(),
             stack_size: 1024,
+            mem_meta: Vec::new(),
+            inline_hint: InlineHint::Default,
         }
+    }
+
+    pub fn with_mem_meta(mut self, meta: MemMeta) -> Self {
+        self.mem_meta.push(meta);
+        self
+    }
+
+    pub fn with_inline_hint(mut self, hint: InlineHint) -> Self {
+        self.inline_hint = hint;
+        self
     }
 
     pub fn with_entry_point(mut self, entry_point: impl Into<String>) -> Self {
@@ -134,6 +170,18 @@ impl Paper {
         grid_dim: (u32, u32, u32),
         block_dim: (u32, u32, u32),
     ) -> Result<CpuParallelExecutionResult, String> {
+        self.run_cpu_parallel_with_shared(rfc, ee, grid_dim, block_dim, &[])
+    }
+
+    pub fn run_cpu_parallel_with_shared<'ctx>(
+        &self,
+        rfc: &RuntimeFunctionCompiler<'ctx>,
+        ee: &ExecutionEngine<'ctx>,
+        grid_dim: (u32, u32, u32),
+        block_dim: (u32, u32, u32),
+        shared_buffers: &[std::sync::Arc<Vec<u8>>],
+    ) -> Result<CpuParallelExecutionResult, String> {
+        self.verify_thread_safety()?;
         let compiled = rfc
             .jit_compile(self.clone(), ee)
             .ok_or_else(|| "Failed to JIT-compile Paper to native CPU machine code".to_string())?;
@@ -179,6 +227,7 @@ impl Paper {
                         let thread_idx = gid % threads_per_block;
 
                         let mut vm = IrisEngine::new().with_thread_context(gid, thread_idx, block_idx);
+                        vm.shared_buffers = shared_buffers.to_vec();
                         unsafe {
                             func(&mut vm);
                         }
@@ -387,6 +436,28 @@ impl Paper {
         Self::load_binary(path)
     }
 
+    pub fn verify_thread_safety(&self) -> Result<(), String> {
+        let check_body = |parts: &[Part]| -> Result<(), String> {
+            for p in parts {
+                if let Part::OwnAlloc { flags, .. } = p {
+                    if (flags & crate::builder::part::OWN_FLAG_THREAD_SHARED) == 0 {
+                        return Err(format!(
+                            "Thread safety violation in paper '{}': non-THREAD_SHARED OwnAlloc captured in parallel kernel",
+                            self.name
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+        for part in &self.parts {
+            if let Part::KernelLaunch { body, .. } = part {
+                check_body(body)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify(&self) -> Result<(), String> {
         let mut labels = std::collections::HashSet::new();
         for part in &self.parts {
@@ -476,6 +547,8 @@ impl Default for Paper {
             parts: Vec::new(),
             locals: Vec::new(),
             stack_size: 1024,
+            mem_meta: Vec::new(),
+            inline_hint: InlineHint::Default,
         }
     }
 }

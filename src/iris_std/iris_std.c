@@ -2812,3 +2812,431 @@ void __iris_std_table_sort(uint64_t tbl_ptr) {
         arr[j] = key;
     }
 }
+
+/* =========================================================================
+ * Phase 1: Slab Bump Allocator, Region Arenas, OwnAlloc/FBIP & Weak Refs
+ * ========================================================================= */
+#include <pthread.h>
+
+#define IRIS_OWN_FLAG_ACYCLIC       (1u << 0)
+#define IRIS_OWN_FLAG_UNIQUE        (1u << 1)
+#define IRIS_OWN_FLAG_CYCLE_CAPABLE (1u << 2)
+#define IRIS_OWN_FLAG_THREAD_SHARED (1u << 3)
+#define IRIS_OWN_FLAG_MMAP          (1u << 7)
+
+#define IRIS_REGION_MAX_IDS     64
+#define IRIS_REGION_MAX_DEPTH   64
+#define IRIS_DEFAULT_SLAB_SIZE  (64u * 1024u)
+#define IRIS_MMAP_THRESHOLD     (16ULL * 1024ULL * 1024ULL)
+#define IRIS_FREELIST_CLASSES   8
+#define IRIS_SUSPECT_CAP        256
+
+typedef struct IrisSlab {
+    uint8_t *ptr;
+    uint8_t *end;
+    struct IrisSlab *prev;
+    size_t capacity;
+} IrisSlab;
+
+typedef struct IrisRegionMark {
+    IrisSlab *slab;
+    uint8_t *cursor;
+} IrisRegionMark;
+
+typedef struct IrisRegionState {
+    IrisSlab *head;
+    IrisRegionMark marks[IRIS_REGION_MAX_DEPTH];
+    uint32_t depth;
+} IrisRegionState;
+
+typedef struct IrisWeakSlot {
+    uint64_t target;
+    struct IrisWeakSlot *next;
+} IrisWeakSlot;
+
+typedef struct IrisOwnHeader {
+    uint32_t refcount;
+    uint8_t  flags;
+    uint8_t  size_class;
+    uint16_t class_id;
+    size_t   alloc_bytes;
+    IrisWeakSlot *weak;
+} IrisOwnHeader;
+
+typedef struct IrisFreeNode {
+    struct IrisFreeNode *next;
+} IrisFreeNode;
+
+typedef struct IrisTlsMem {
+    IrisRegionState regions[IRIS_REGION_MAX_IDS];
+    IrisFreeNode *freelists[IRIS_FREELIST_CLASSES];
+    IrisOwnHeader *suspects[IRIS_SUSPECT_CAP];
+    uint32_t suspect_count;
+} IrisTlsMem;
+
+static pthread_key_t g_iris_tls_key;
+static pthread_once_t g_iris_tls_once = PTHREAD_ONCE_INIT;
+
+static void iris_free_slab_chain(IrisSlab *s) {
+    while (s != NULL) {
+        IrisSlab *prev = s->prev;
+        free(s);
+        s = prev;
+    }
+}
+
+static void iris_tls_destroy(void *arg) {
+    IrisTlsMem *tls = (IrisTlsMem *)arg;
+    if (!tls) return;
+    for (int i = 0; i < IRIS_REGION_MAX_IDS; i++) {
+        iris_free_slab_chain(tls->regions[i].head);
+        tls->regions[i].head = NULL;
+    }
+    for (int c = 0; c < IRIS_FREELIST_CLASSES; c++) {
+        IrisFreeNode *n = tls->freelists[c];
+        while (n) {
+            IrisFreeNode *next = n->next;
+            free(n);
+            n = next;
+        }
+        tls->freelists[c] = NULL;
+    }
+    free(tls);
+}
+
+static void iris_tls_init_key(void) {
+    pthread_key_create(&g_iris_tls_key, iris_tls_destroy);
+}
+
+static inline IrisTlsMem *iris_get_tls(void) {
+    pthread_once(&g_iris_tls_once, iris_tls_init_key);
+    IrisTlsMem *tls = (IrisTlsMem *)pthread_getspecific(g_iris_tls_key);
+    if (__builtin_expect(tls == NULL, 0)) {
+        tls = (IrisTlsMem *)calloc(1, sizeof(IrisTlsMem));
+        if (tls) {
+            pthread_setspecific(g_iris_tls_key, tls);
+        }
+    }
+    return tls;
+}
+
+static IrisSlab *iris_slab_new(size_t min_bytes, IrisSlab *prev) {
+    size_t cap = IRIS_DEFAULT_SLAB_SIZE;
+    if (min_bytes + 64 > cap) {
+        cap = (min_bytes + 4095u) & ~(size_t)4095u;
+    }
+    IrisSlab *s = (IrisSlab *)malloc(sizeof(IrisSlab) + cap);
+    if (!s) return NULL;
+    uint8_t *base = (uint8_t *)(s + 1);
+    s->ptr = base;
+    s->end = base + cap;
+    s->prev = prev;
+    s->capacity = cap;
+    return s;
+}
+
+__attribute__((noinline, cold))
+uint64_t __iris_std_slab_grow(void *slab_slot_ptr, size_t size, size_t align) {
+    if (!slab_slot_ptr) return 0;
+    IrisSlab **head_ptr = (IrisSlab **)slab_slot_ptr;
+    size_t a = align > 0 ? align : 8;
+    IrisSlab *ns = iris_slab_new(size + a, *head_ptr);
+    if (!ns) return 0;
+    *head_ptr = ns;
+    uintptr_t p = (uintptr_t)ns->ptr;
+    uintptr_t aligned = (p + a - 1u) & ~(a - 1u);
+    ns->ptr = (uint8_t *)(aligned + size);
+    return (uint64_t)aligned;
+}
+
+__attribute__((noinline, cold))
+uint64_t __iris_std_tls_slab_grow(void *inline_slab_ptr, size_t size, size_t align) {
+    if (!inline_slab_ptr) return 0;
+    IrisSlab *inline_slab = (IrisSlab *)inline_slab_ptr;
+    size_t a = align > 0 ? align : 8;
+    IrisSlab *ns = iris_slab_new(size + a, inline_slab->prev);
+    if (!ns) return 0;
+    uintptr_t p = (uintptr_t)ns->ptr;
+    uintptr_t aligned = (p + a - 1u) & ~(a - 1u);
+    inline_slab->ptr = (uint8_t *)(aligned + size);
+    inline_slab->end = ns->end;
+    inline_slab->prev = ns;
+    return (uint64_t)aligned;
+}
+
+void __iris_std_free(uint64_t ptr) {
+    if (ptr != 0) {
+        free((void *)(uintptr_t)ptr);
+    }
+}
+
+uint64_t __iris_std_region_enter(uint16_t region_id) {
+    IrisTlsMem *tls = iris_get_tls();
+    if (!tls) return 0;
+    IrisRegionState *rs = &tls->regions[region_id % IRIS_REGION_MAX_IDS];
+    if (!rs->head) {
+        rs->head = iris_slab_new(IRIS_DEFAULT_SLAB_SIZE, NULL);
+        if (!rs->head) return 0;
+    }
+    if (rs->depth < IRIS_REGION_MAX_DEPTH) {
+        rs->marks[rs->depth].slab = rs->head;
+        rs->marks[rs->depth].cursor = rs->head->ptr;
+        rs->depth++;
+    }
+    return (uint64_t)(uintptr_t)rs->head->ptr;
+}
+
+uint64_t __iris_std_region_alloc(uint16_t region_id, uint64_t size, uint16_t align) {
+    IrisTlsMem *tls = iris_get_tls();
+    if (!tls) return 0;
+    IrisRegionState *rs = &tls->regions[region_id % IRIS_REGION_MAX_IDS];
+    if (!rs->head) {
+        rs->head = iris_slab_new(size + align, NULL);
+        if (!rs->head) return 0;
+    }
+    size_t a = align > 0 ? (size_t)align : 8;
+    size_t sz = (size_t)size;
+    IrisSlab *s = rs->head;
+    uintptr_t cur = (uintptr_t)s->ptr;
+    uintptr_t aligned = (cur + a - 1u) & ~(a - 1u);
+    uintptr_t next = aligned + sz;
+    if (__builtin_expect(next <= (uintptr_t)s->end, 1)) {
+        s->ptr = (uint8_t *)next;
+        return (uint64_t)aligned;
+    }
+    return __iris_std_slab_grow(&rs->head, sz, a);
+}
+
+void __iris_std_region_exit(uint16_t region_id) {
+    IrisTlsMem *tls = iris_get_tls();
+    if (!tls) return;
+    IrisRegionState *rs = &tls->regions[region_id % IRIS_REGION_MAX_IDS];
+    if (rs->depth == 0) return;
+    rs->depth--;
+    IrisSlab *saved_slab = rs->marks[rs->depth].slab;
+    uint8_t *saved_cursor = rs->marks[rs->depth].cursor;
+    while (rs->head && rs->head != saved_slab) {
+        IrisSlab *prev = rs->head->prev;
+        free(rs->head);
+        rs->head = prev;
+    }
+    if (rs->head) {
+        rs->head->ptr = saved_cursor;
+    }
+}
+
+static inline uint8_t iris_size_class(size_t payload_bytes) {
+    if (payload_bytes <= 16) return 0;
+    if (payload_bytes <= 32) return 1;
+    if (payload_bytes <= 64) return 2;
+    if (payload_bytes <= 128) return 3;
+    if (payload_bytes <= 256) return 4;
+    if (payload_bytes <= 512) return 5;
+    if (payload_bytes <= 1024) return 6;
+    if (payload_bytes <= 4096) return 7;
+    return 0xFF;
+}
+
+static inline size_t iris_class_bytes(uint8_t sc) {
+    static const size_t table[IRIS_FREELIST_CLASSES] = {16, 32, 64, 128, 256, 512, 1024, 4096};
+    return sc < IRIS_FREELIST_CLASSES ? table[sc] : 0;
+}
+
+static inline IrisOwnHeader *iris_own_hdr(uint64_t ptr) {
+    return ((IrisOwnHeader *)(uintptr_t)ptr) - 1;
+}
+
+uint64_t __iris_std_own_alloc(uint16_t class_id, uint8_t flags, size_t payload_bytes) {
+    size_t sz = payload_bytes > 0 ? payload_bytes : 8;
+    if (sz >= IRIS_MMAP_THRESHOLD) {
+        size_t total = sizeof(IrisOwnHeader) + sz;
+        void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) return 0;
+        IrisOwnHeader *hdr = (IrisOwnHeader *)raw;
+        hdr->refcount = 1;
+        hdr->flags = (uint8_t)(flags | IRIS_OWN_FLAG_MMAP);
+        hdr->size_class = 0xFF;
+        hdr->class_id = class_id;
+        hdr->alloc_bytes = total;
+        hdr->weak = NULL;
+        return (uint64_t)(uintptr_t)(hdr + 1);
+    }
+
+    uint8_t sc = iris_size_class(sz);
+    IrisOwnHeader *hdr = NULL;
+    size_t slot_bytes = sc < IRIS_FREELIST_CLASSES ? iris_class_bytes(sc) : sz;
+    size_t total = sizeof(IrisOwnHeader) + slot_bytes;
+
+    if (sc < IRIS_FREELIST_CLASSES && !(flags & IRIS_OWN_FLAG_THREAD_SHARED)) {
+        IrisTlsMem *tls = iris_get_tls();
+        if (tls && tls->freelists[sc]) {
+            IrisFreeNode *node = tls->freelists[sc];
+            tls->freelists[sc] = node->next;
+            hdr = (IrisOwnHeader *)node;
+        }
+    }
+    if (!hdr) {
+        hdr = (IrisOwnHeader *)malloc(total);
+        if (!hdr) return 0;
+    }
+    hdr->refcount = 1;
+    hdr->flags = flags;
+    hdr->size_class = sc;
+    hdr->class_id = class_id;
+    hdr->alloc_bytes = total;
+    hdr->weak = NULL;
+    return (uint64_t)(uintptr_t)(hdr + 1);
+}
+
+void __iris_std_own_dup(uint64_t ptr) {
+    if (ptr == 0) return;
+    IrisOwnHeader *hdr = iris_own_hdr(ptr);
+    if (hdr->flags & IRIS_OWN_FLAG_THREAD_SHARED) {
+        __atomic_fetch_add(&hdr->refcount, 1u, __ATOMIC_RELAXED);
+    } else {
+        hdr->refcount++;
+    }
+}
+
+static void iris_clear_weak_slots(IrisOwnHeader *hdr) {
+    IrisWeakSlot *w = hdr->weak;
+    while (w) {
+        IrisWeakSlot *next = w->next;
+        w->target = 0;
+        w->next = NULL;
+        w = next;
+    }
+    hdr->weak = NULL;
+}
+
+static void iris_record_suspect(IrisOwnHeader *hdr) {
+    IrisTlsMem *tls = iris_get_tls();
+    if (!tls) return;
+    for (uint32_t i = 0; i < tls->suspect_count; i++) {
+        if (tls->suspects[i] == hdr) return;
+    }
+    if (tls->suspect_count < IRIS_SUSPECT_CAP) {
+        tls->suspects[tls->suspect_count++] = hdr;
+    }
+}
+
+static void iris_remove_suspect(IrisOwnHeader *hdr) {
+    IrisTlsMem *tls = iris_get_tls();
+    if (!tls || tls->suspect_count == 0) return;
+    for (uint32_t i = 0; i < tls->suspect_count; i++) {
+        if (tls->suspects[i] == hdr) {
+            tls->suspects[i] = tls->suspects[--tls->suspect_count];
+            return;
+        }
+    }
+}
+
+void __iris_std_own_drop(uint64_t ptr) {
+    if (ptr == 0) return;
+    IrisOwnHeader *hdr = iris_own_hdr(ptr);
+    uint32_t rc;
+    if (hdr->flags & IRIS_OWN_FLAG_THREAD_SHARED) {
+        rc = __atomic_sub_fetch(&hdr->refcount, 1u, __ATOMIC_ACQ_REL);
+    } else {
+        if (hdr->refcount == 0) return;
+        rc = --hdr->refcount;
+    }
+    if (rc == 0) {
+        if (hdr->flags & IRIS_OWN_FLAG_CYCLE_CAPABLE) {
+            iris_remove_suspect(hdr);
+        }
+        iris_clear_weak_slots(hdr);
+        if (hdr->flags & IRIS_OWN_FLAG_MMAP) {
+            munmap(hdr, hdr->alloc_bytes);
+            return;
+        }
+        if (hdr->size_class < IRIS_FREELIST_CLASSES && !(hdr->flags & IRIS_OWN_FLAG_THREAD_SHARED)) {
+            IrisTlsMem *tls = iris_get_tls();
+            if (tls) {
+                IrisFreeNode *node = (IrisFreeNode *)hdr;
+                node->next = tls->freelists[hdr->size_class];
+                tls->freelists[hdr->size_class] = node;
+                return;
+            }
+        }
+        free(hdr);
+    } else if (hdr->flags & IRIS_OWN_FLAG_CYCLE_CAPABLE) {
+        iris_record_suspect(hdr);
+    }
+}
+
+uint64_t __iris_std_own_reuse(uint64_t ptr, uint16_t class_id, uint8_t flags, size_t payload_bytes) {
+    if (ptr != 0) {
+        IrisOwnHeader *hdr = iris_own_hdr(ptr);
+        size_t need = sizeof(IrisOwnHeader) + (payload_bytes > 0 ? payload_bytes : 8);
+        int is_unique = (hdr->flags & IRIS_OWN_FLAG_UNIQUE) != 0 || hdr->refcount == 1;
+        if (is_unique && hdr->alloc_bytes >= need && !(hdr->flags & IRIS_OWN_FLAG_MMAP)) {
+            hdr->refcount = 1;
+            hdr->flags = flags;
+            hdr->class_id = class_id;
+            return ptr;
+        }
+        __iris_std_own_drop(ptr);
+    }
+    return __iris_std_own_alloc(class_id, flags, payload_bytes);
+}
+
+static pthread_mutex_t g_iris_weak_lock = PTHREAD_MUTEX_INITIALIZER;
+static IrisWeakSlot *g_iris_weak_pool = NULL;
+static size_t g_iris_weak_used = 0;
+static size_t g_iris_weak_cap = 0;
+
+uint64_t __iris_std_weak_ref(uint64_t target_ptr) {
+    if (target_ptr == 0) return 0;
+    IrisOwnHeader *hdr = iris_own_hdr(target_ptr);
+    pthread_mutex_lock(&g_iris_weak_lock);
+    if (g_iris_weak_used >= g_iris_weak_cap) {
+        size_t new_cap = g_iris_weak_cap == 0 ? 64 : g_iris_weak_cap * 2;
+        IrisWeakSlot *np = (IrisWeakSlot *)realloc(g_iris_weak_pool, new_cap * sizeof(IrisWeakSlot));
+        if (!np) {
+            pthread_mutex_unlock(&g_iris_weak_lock);
+            return 0;
+        }
+        g_iris_weak_pool = np;
+        g_iris_weak_cap = new_cap;
+    }
+    IrisWeakSlot *slot = &g_iris_weak_pool[g_iris_weak_used++];
+    slot->target = target_ptr;
+    slot->next = hdr->weak;
+    hdr->weak = slot;
+    pthread_mutex_unlock(&g_iris_weak_lock);
+    return (uint64_t)(uintptr_t)slot;
+}
+
+uint64_t __iris_std_weak_load(uint64_t weak_ptr) {
+    if (weak_ptr == 0) return 0;
+    IrisWeakSlot *slot = (IrisWeakSlot *)(uintptr_t)weak_ptr;
+    return slot->target;
+}
+
+/* Reclaim any cycle-capable suspects whose refcount dropped to 0 or drain
+ * the suspect buffer on explicit collection boundaries (zero cost for acyclic
+ * objects since only IRIS_OWN_FLAG_CYCLE_CAPABLE roots enter tls->suspects). */
+size_t __iris_std_collect_cycles(void) {
+    IrisTlsMem *tls = iris_get_tls();
+    if (!tls || tls->suspect_count == 0) return 0;
+    size_t freed = 0;
+    uint32_t write = 0;
+    for (uint32_t i = 0; i < tls->suspect_count; i++) {
+        IrisOwnHeader *hdr = tls->suspects[i];
+        if (!hdr) continue;
+        if (hdr->refcount == 0) {
+            iris_clear_weak_slots(hdr);
+            if (hdr->flags & IRIS_OWN_FLAG_MMAP) {
+                munmap(hdr, hdr->alloc_bytes);
+            } else {
+                free(hdr);
+            }
+            freed++;
+        } else {
+            tls->suspects[write++] = hdr;
+        }
+    }
+    tls->suspect_count = write;
+    return freed;
+}

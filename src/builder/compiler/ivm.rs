@@ -400,6 +400,47 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     chunk.write(size as u16);
                 },
                 Part::DeviceHeapAlloc { .. } => chunk.write(OpCode::DeviceMemoryAlloc),
+                Part::RegionEnter(_) => {
+                    chunk.write(OpCode::NoOperation);
+                }
+                Part::RegionExit(_) => {
+                    chunk.write(OpCode::NoOperation);
+                }
+                Part::RegionAlloc { size, .. } => {
+                    chunk.write(OpCode::AllocStackStruct);
+                    chunk.write((size.min(u16::MAX as u64)) as u16);
+                }
+                Part::OwnAlloc { .. } => {
+                    chunk.write(OpCode::AllocStruct);
+                    chunk.write(64u16);
+                }
+                Part::OwnDup => {
+                    chunk.write(OpCode::DuplicateTop);
+                }
+                Part::OwnReuse => {
+                    chunk.write(OpCode::AllocStruct);
+                    chunk.write(64u16);
+                }
+                Part::OwnDrop => {
+                    chunk.write(OpCode::FreeRaw);
+                }
+                Part::WeakRef => {
+                    chunk.write(OpCode::DuplicateTop);
+                }
+                Part::WeakLoad => {
+                    chunk.write(OpCode::NoOperation);
+                }
+                Part::AtomicLoad { size, .. } => {
+                    chunk.write(OpCode::LoadPtr);
+                    chunk.write(size as u8);
+                }
+                Part::AtomicStore { size, .. } => {
+                    chunk.write(OpCode::StorePtr);
+                    chunk.write(size as u8);
+                }
+                Part::AtomicFence(_) => {
+                    chunk.write(OpCode::NoOperation);
+                }
                 Part::IntegerToDecimal(_unsigned, to_size) => match to_size {
                     Size::S32 => chunk.write(OpCode::ConvertInt64ToFloat32),
                     _ => chunk.write(OpCode::ConvertInt64ToFloat64),
