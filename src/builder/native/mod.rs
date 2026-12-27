@@ -231,6 +231,7 @@ impl<'ctx> NativeCompiler<'ctx> {
             cmd.arg("-ffast-math");
             cmd.arg("-Wno-override-module");
             cmd.arg("-lm");
+            cmd.arg("-ldl");
             for arg in &config.linker_args {
                 cmd.arg(arg);
             }
@@ -265,6 +266,7 @@ impl<'ctx> NativeCompiler<'ctx> {
         if std_lib_path.exists() {
             cmd.arg(&std_lib_path);
             cmd.arg("-lm");
+            cmd.arg("-ldl");
         }
 
         for arg in &config.linker_args {

@@ -179,6 +179,21 @@ extern "C" {
     pub fn __iris_std_sys_args_count() -> usize;
     pub fn __iris_std_sys_args_get(index: usize) -> u64;
     pub fn __iris_std_sys_exit(code: i32);
+    pub fn __iris_std_gpu_init() -> i32;
+    pub fn __iris_std_gpu_available() -> i32;
+    pub fn __iris_std_gpu_alloc(bytes: u64) -> u64;
+    pub fn __iris_std_gpu_free(handle: u64);
+    pub fn __iris_std_gpu_copy_to(handle: u64, host_ptr: u64, bytes: u64) -> i32;
+    pub fn __iris_std_gpu_copy_from(handle: u64, host_ptr: u64, bytes: u64) -> i32;
+    pub fn __iris_std_gpu_launch(
+        spirv: *const u8,
+        spirv_bytes: u64,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        buf_handle: u64,
+    ) -> i32;
+    pub fn __iris_std_gpu_wait() -> i32;
 }
 
 pub fn get_iris_std_symbols() -> Vec<(&'static str, usize)> {

@@ -87,6 +87,31 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
             "__iris_std_slab_grow" | "__iris_std_tls_slab_grow" => {
                 i64_type.fn_type(&[ptr_type.into(), i64_type.into(), i64_type.into()], false)
             }
+            "__iris_std_gpu_init" | "__iris_std_gpu_available" | "__iris_std_gpu_wait" => {
+                i32_type.fn_type(&[], false)
+            }
+            "__iris_std_gpu_alloc" => {
+                i64_type.fn_type(&[i64_type.into()], false)
+            }
+            "__iris_std_gpu_free" => {
+                void_type.fn_type(&[i64_type.into()], false)
+            }
+            "__iris_std_gpu_copy_to" | "__iris_std_gpu_copy_from" => {
+                i32_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false)
+            }
+            "__iris_std_gpu_launch" => {
+                i32_type.fn_type(
+                    &[
+                        ptr_type.into(),
+                        i64_type.into(),
+                        i32_type.into(),
+                        i32_type.into(),
+                        i32_type.into(),
+                        i64_type.into(),
+                    ],
+                    false,
+                )
+            }
             "__iris_std_vec_alloc" => {
                 i64_type.fn_type(&[i64_type.into(), i64_type.into()], false)
             }

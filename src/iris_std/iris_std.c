@@ -2813,9 +2813,9 @@ void __iris_std_table_sort(uint64_t tbl_ptr) {
     }
 }
 
-/* =========================================================================
- * Phase 1: Slab Bump Allocator, Region Arenas, OwnAlloc/FBIP & Weak Refs
- * ========================================================================= */
+
+
+
 #include <pthread.h>
 
 #define IRIS_OWN_FLAG_ACYCLIC       (1u << 0)
@@ -3214,9 +3214,9 @@ uint64_t __iris_std_weak_load(uint64_t weak_ptr) {
     return slot->target;
 }
 
-/* Reclaim any cycle-capable suspects whose refcount dropped to 0 or drain
- * the suspect buffer on explicit collection boundaries (zero cost for acyclic
- * objects since only IRIS_OWN_FLAG_CYCLE_CAPABLE roots enter tls->suspects). */
+
+
+
 size_t __iris_std_collect_cycles(void) {
     IrisTlsMem *tls = iris_get_tls();
     if (!tls || tls->suspect_count == 0) return 0;
@@ -3240,3 +3240,488 @@ size_t __iris_std_collect_cycles(void) {
     tls->suspect_count = write;
     return freed;
 }
+
+#if defined(__linux__) && __has_include(<vulkan/vulkan.h>)
+#include <dlfcn.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+typedef struct {
+    int initialized;
+    int available;
+    void *lib;
+    VkInstance instance;
+    VkPhysicalDevice phys;
+    VkDevice device;
+    VkQueue queue;
+    uint32_t queue_family;
+    VkCommandPool cmd_pool;
+    VkCommandBuffer cmd_buf;
+    VkFence fence;
+    int fence_pending;
+    VkDescriptorPool desc_pool;
+    VkDescriptorSetLayout desc_layout;
+    VkPipelineLayout pipe_layout;
+    VkPipeline pending_pipe;
+
+    PFN_vkGetInstanceProcAddr pfn_vkGetInstanceProcAddr;
+    PFN_vkCreateInstance pfn_vkCreateInstance;
+    PFN_vkDestroyInstance pfn_vkDestroyInstance;
+    PFN_vkEnumeratePhysicalDevices pfn_vkEnumeratePhysicalDevices;
+    PFN_vkGetPhysicalDeviceProperties pfn_vkGetPhysicalDeviceProperties;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties pfn_vkGetPhysicalDeviceQueueFamilyProperties;
+    PFN_vkGetPhysicalDeviceMemoryProperties pfn_vkGetPhysicalDeviceMemoryProperties;
+    PFN_vkCreateDevice pfn_vkCreateDevice;
+    PFN_vkDestroyDevice pfn_vkDestroyDevice;
+    PFN_vkGetDeviceQueue pfn_vkGetDeviceQueue;
+    PFN_vkCreateBuffer pfn_vkCreateBuffer;
+    PFN_vkDestroyBuffer pfn_vkDestroyBuffer;
+    PFN_vkGetBufferMemoryRequirements pfn_vkGetBufferMemoryRequirements;
+    PFN_vkAllocateMemory pfn_vkAllocateMemory;
+    PFN_vkFreeMemory pfn_vkFreeMemory;
+    PFN_vkBindBufferMemory pfn_vkBindBufferMemory;
+    PFN_vkMapMemory pfn_vkMapMemory;
+    PFN_vkUnmapMemory pfn_vkUnmapMemory;
+    PFN_vkCreateCommandPool pfn_vkCreateCommandPool;
+    PFN_vkAllocateCommandBuffers pfn_vkAllocateCommandBuffers;
+    PFN_vkBeginCommandBuffer pfn_vkBeginCommandBuffer;
+    PFN_vkEndCommandBuffer pfn_vkEndCommandBuffer;
+    PFN_vkResetCommandBuffer pfn_vkResetCommandBuffer;
+    PFN_vkCreateFence pfn_vkCreateFence;
+    PFN_vkWaitForFences pfn_vkWaitForFences;
+    PFN_vkResetFences pfn_vkResetFences;
+    PFN_vkQueueSubmit pfn_vkQueueSubmit;
+    PFN_vkCreateShaderModule pfn_vkCreateShaderModule;
+    PFN_vkDestroyShaderModule pfn_vkDestroyShaderModule;
+    PFN_vkCreateDescriptorSetLayout pfn_vkCreateDescriptorSetLayout;
+    PFN_vkCreatePipelineLayout pfn_vkCreatePipelineLayout;
+    PFN_vkCreateComputePipelines pfn_vkCreateComputePipelines;
+    PFN_vkDestroyPipeline pfn_vkDestroyPipeline;
+    PFN_vkCreateDescriptorPool pfn_vkCreateDescriptorPool;
+    PFN_vkAllocateDescriptorSets pfn_vkAllocateDescriptorSets;
+    PFN_vkResetDescriptorPool pfn_vkResetDescriptorPool;
+    PFN_vkUpdateDescriptorSets pfn_vkUpdateDescriptorSets;
+    PFN_vkCmdBindPipeline pfn_vkCmdBindPipeline;
+    PFN_vkCmdBindDescriptorSets pfn_vkCmdBindDescriptorSets;
+    PFN_vkCmdDispatch pfn_vkCmdDispatch;
+} IrisGpuState;
+
+typedef struct {
+    int is_vk;
+    uint64_t size;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    void *host_fallback;
+} IrisGpuBuffer;
+
+static IrisGpuState g_iris_gpu = {0};
+
+static uint32_t iris_gpu_find_mem_type(uint32_t filter, VkMemoryPropertyFlags props) {
+    VkPhysicalDeviceMemoryProperties mp;
+    g_iris_gpu.pfn_vkGetPhysicalDeviceMemoryProperties(g_iris_gpu.phys, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((filter & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & props) == props)) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+int32_t __iris_std_gpu_init(void) {
+    if (g_iris_gpu.initialized) return g_iris_gpu.available ? 0 : -1;
+    g_iris_gpu.initialized = 1;
+
+    g_iris_gpu.lib = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_iris_gpu.lib) return -1;
+
+    g_iris_gpu.pfn_vkGetInstanceProcAddr =
+        (PFN_vkGetInstanceProcAddr)dlsym(g_iris_gpu.lib, "vkGetInstanceProcAddr");
+    if (!g_iris_gpu.pfn_vkGetInstanceProcAddr) return -1;
+
+    g_iris_gpu.pfn_vkCreateInstance =
+        (PFN_vkCreateInstance)g_iris_gpu.pfn_vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+    if (!g_iris_gpu.pfn_vkCreateInstance) return -1;
+
+    VkApplicationInfo app = {0};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "iris-standalone";
+    app.apiVersion = VK_API_VERSION_1_0;
+
+    VkInstanceCreateInfo ici = {0};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+
+    if (g_iris_gpu.pfn_vkCreateInstance(&ici, NULL, &g_iris_gpu.instance) != VK_SUCCESS) {
+        return -1;
+    }
+
+#define LOAD_INST(fn) g_iris_gpu.pfn_##fn = (PFN_##fn)g_iris_gpu.pfn_vkGetInstanceProcAddr(g_iris_gpu.instance, #fn)
+    LOAD_INST(vkDestroyInstance);
+    LOAD_INST(vkEnumeratePhysicalDevices);
+    LOAD_INST(vkGetPhysicalDeviceProperties);
+    LOAD_INST(vkGetPhysicalDeviceQueueFamilyProperties);
+    LOAD_INST(vkGetPhysicalDeviceMemoryProperties);
+    LOAD_INST(vkCreateDevice);
+    LOAD_INST(vkDestroyDevice);
+    LOAD_INST(vkGetDeviceQueue);
+    LOAD_INST(vkCreateBuffer);
+    LOAD_INST(vkDestroyBuffer);
+    LOAD_INST(vkGetBufferMemoryRequirements);
+    LOAD_INST(vkAllocateMemory);
+    LOAD_INST(vkFreeMemory);
+    LOAD_INST(vkBindBufferMemory);
+    LOAD_INST(vkMapMemory);
+    LOAD_INST(vkUnmapMemory);
+    LOAD_INST(vkCreateCommandPool);
+    LOAD_INST(vkAllocateCommandBuffers);
+    LOAD_INST(vkBeginCommandBuffer);
+    LOAD_INST(vkEndCommandBuffer);
+    LOAD_INST(vkResetCommandBuffer);
+    LOAD_INST(vkCreateFence);
+    LOAD_INST(vkWaitForFences);
+    LOAD_INST(vkResetFences);
+    LOAD_INST(vkQueueSubmit);
+    LOAD_INST(vkCreateShaderModule);
+    LOAD_INST(vkDestroyShaderModule);
+    LOAD_INST(vkCreateDescriptorSetLayout);
+    LOAD_INST(vkCreatePipelineLayout);
+    LOAD_INST(vkCreateComputePipelines);
+    LOAD_INST(vkDestroyPipeline);
+    LOAD_INST(vkCreateDescriptorPool);
+    LOAD_INST(vkAllocateDescriptorSets);
+    LOAD_INST(vkResetDescriptorPool);
+    LOAD_INST(vkUpdateDescriptorSets);
+    LOAD_INST(vkCmdBindPipeline);
+    LOAD_INST(vkCmdBindDescriptorSets);
+    LOAD_INST(vkCmdDispatch);
+#undef LOAD_INST
+
+    uint32_t dev_count = 0;
+    if (g_iris_gpu.pfn_vkEnumeratePhysicalDevices(g_iris_gpu.instance, &dev_count, NULL) != VK_SUCCESS || dev_count == 0) {
+        return -1;
+    }
+    VkPhysicalDevice *devs = (VkPhysicalDevice *)malloc(sizeof(VkPhysicalDevice) * dev_count);
+    g_iris_gpu.pfn_vkEnumeratePhysicalDevices(g_iris_gpu.instance, &dev_count, devs);
+    g_iris_gpu.phys = devs[0];
+    for (uint32_t i = 0; i < dev_count; i++) {
+        VkPhysicalDeviceProperties props;
+        g_iris_gpu.pfn_vkGetPhysicalDeviceProperties(devs[i], &props);
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            g_iris_gpu.phys = devs[i];
+            break;
+        }
+    }
+    free(devs);
+
+    uint32_t qf_count = 0;
+    g_iris_gpu.pfn_vkGetPhysicalDeviceQueueFamilyProperties(g_iris_gpu.phys, &qf_count, NULL);
+    VkQueueFamilyProperties *qfs = (VkQueueFamilyProperties *)malloc(sizeof(VkQueueFamilyProperties) * qf_count);
+    g_iris_gpu.pfn_vkGetPhysicalDeviceQueueFamilyProperties(g_iris_gpu.phys, &qf_count, qfs);
+    uint32_t chosen = UINT32_MAX;
+    for (uint32_t i = 0; i < qf_count; i++) {
+        if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+            chosen = i;
+            break;
+        }
+    }
+    free(qfs);
+    if (chosen == UINT32_MAX) return -1;
+    g_iris_gpu.queue_family = chosen;
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {0};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = chosen;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+
+    VkDeviceCreateInfo dci = {0};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+
+    if (g_iris_gpu.pfn_vkCreateDevice(g_iris_gpu.phys, &dci, NULL, &g_iris_gpu.device) != VK_SUCCESS) {
+        return -1;
+    }
+    g_iris_gpu.pfn_vkGetDeviceQueue(g_iris_gpu.device, chosen, 0, &g_iris_gpu.queue);
+
+    VkCommandPoolCreateInfo cpci = {0};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = chosen;
+    if (g_iris_gpu.pfn_vkCreateCommandPool(g_iris_gpu.device, &cpci, NULL, &g_iris_gpu.cmd_pool) != VK_SUCCESS) {
+        return -1;
+    }
+
+    VkCommandBufferAllocateInfo cbai = {0};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = g_iris_gpu.cmd_pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    if (g_iris_gpu.pfn_vkAllocateCommandBuffers(g_iris_gpu.device, &cbai, &g_iris_gpu.cmd_buf) != VK_SUCCESS) {
+        return -1;
+    }
+
+    VkFenceCreateInfo fci = {0};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (g_iris_gpu.pfn_vkCreateFence(g_iris_gpu.device, &fci, NULL, &g_iris_gpu.fence) != VK_SUCCESS) {
+        return -1;
+    }
+
+    VkDescriptorSetLayoutBinding binding = {0};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dslci = {0};
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.bindingCount = 1;
+    dslci.pBindings = &binding;
+    if (g_iris_gpu.pfn_vkCreateDescriptorSetLayout(g_iris_gpu.device, &dslci, NULL, &g_iris_gpu.desc_layout) != VK_SUCCESS) {
+        return -1;
+    }
+
+    VkPipelineLayoutCreateInfo plci = {0};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &g_iris_gpu.desc_layout;
+    if (g_iris_gpu.pfn_vkCreatePipelineLayout(g_iris_gpu.device, &plci, NULL, &g_iris_gpu.pipe_layout) != VK_SUCCESS) {
+        return -1;
+    }
+
+    VkDescriptorPoolSize dps = {0};
+    dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    dps.descriptorCount = 16;
+    VkDescriptorPoolCreateInfo dpci = {0};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 16;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &dps;
+    if (g_iris_gpu.pfn_vkCreateDescriptorPool(g_iris_gpu.device, &dpci, NULL, &g_iris_gpu.desc_pool) != VK_SUCCESS) {
+        return -1;
+    }
+
+    g_iris_gpu.available = 1;
+    return 0;
+}
+
+int32_t __iris_std_gpu_available(void) {
+    if (!g_iris_gpu.initialized) __iris_std_gpu_init();
+    return g_iris_gpu.available;
+}
+
+uint64_t __iris_std_gpu_alloc(uint64_t bytes) {
+    if (bytes == 0) bytes = 4;
+    if (!g_iris_gpu.initialized) __iris_std_gpu_init();
+
+    IrisGpuBuffer *buf = (IrisGpuBuffer *)calloc(1, sizeof(IrisGpuBuffer));
+    if (!buf) return 0;
+    buf->size = bytes;
+
+    if (g_iris_gpu.available) {
+        VkBufferCreateInfo bci = {0};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (g_iris_gpu.pfn_vkCreateBuffer(g_iris_gpu.device, &bci, NULL, &buf->buffer) == VK_SUCCESS) {
+            VkMemoryRequirements req;
+            g_iris_gpu.pfn_vkGetBufferMemoryRequirements(g_iris_gpu.device, buf->buffer, &req);
+            uint32_t mt = iris_gpu_find_mem_type(
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            );
+            if (mt != UINT32_MAX) {
+                VkMemoryAllocateInfo mai = {0};
+                mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = mt;
+                if (g_iris_gpu.pfn_vkAllocateMemory(g_iris_gpu.device, &mai, NULL, &buf->memory) == VK_SUCCESS) {
+                    g_iris_gpu.pfn_vkBindBufferMemory(g_iris_gpu.device, buf->buffer, buf->memory, 0);
+                    buf->is_vk = 1;
+                    return (uint64_t)(uintptr_t)buf;
+                }
+            }
+            g_iris_gpu.pfn_vkDestroyBuffer(g_iris_gpu.device, buf->buffer, NULL);
+        }
+    }
+
+    buf->host_fallback = calloc(1, (size_t)bytes);
+    if (!buf->host_fallback) {
+        free(buf);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)buf;
+}
+
+void __iris_std_gpu_free(uint64_t handle) {
+    if (!handle) return;
+    IrisGpuBuffer *buf = (IrisGpuBuffer *)(uintptr_t)handle;
+    if (buf->is_vk && g_iris_gpu.available) {
+        __iris_std_gpu_wait();
+        g_iris_gpu.pfn_vkDestroyBuffer(g_iris_gpu.device, buf->buffer, NULL);
+        g_iris_gpu.pfn_vkFreeMemory(g_iris_gpu.device, buf->memory, NULL);
+    } else if (buf->host_fallback) {
+        free(buf->host_fallback);
+    }
+    free(buf);
+}
+
+int32_t __iris_std_gpu_copy_to(uint64_t handle, uint64_t host_ptr, uint64_t bytes) {
+    if (!handle || !host_ptr) return -1;
+    IrisGpuBuffer *buf = (IrisGpuBuffer *)(uintptr_t)handle;
+    if (bytes > buf->size) bytes = buf->size;
+    if (buf->is_vk && g_iris_gpu.available) {
+        void *mapped = NULL;
+        if (g_iris_gpu.pfn_vkMapMemory(g_iris_gpu.device, buf->memory, 0, bytes, 0, &mapped) != VK_SUCCESS) {
+            return -1;
+        }
+        memcpy(mapped, (const void *)(uintptr_t)host_ptr, (size_t)bytes);
+        g_iris_gpu.pfn_vkUnmapMemory(g_iris_gpu.device, buf->memory);
+        return 0;
+    }
+    memcpy(buf->host_fallback, (const void *)(uintptr_t)host_ptr, (size_t)bytes);
+    return 0;
+}
+
+int32_t __iris_std_gpu_wait(void) {
+    if (!g_iris_gpu.available || !g_iris_gpu.fence_pending) return 0;
+    VkResult r = g_iris_gpu.pfn_vkWaitForFences(g_iris_gpu.device, 1, &g_iris_gpu.fence, VK_TRUE, UINT64_MAX);
+    g_iris_gpu.pfn_vkResetFences(g_iris_gpu.device, 1, &g_iris_gpu.fence);
+    g_iris_gpu.fence_pending = 0;
+    if (g_iris_gpu.pending_pipe != VK_NULL_HANDLE) {
+        g_iris_gpu.pfn_vkDestroyPipeline(g_iris_gpu.device, g_iris_gpu.pending_pipe, NULL);
+        g_iris_gpu.pending_pipe = VK_NULL_HANDLE;
+    }
+    return r == VK_SUCCESS ? 0 : -1;
+}
+
+int32_t __iris_std_gpu_copy_from(uint64_t handle, uint64_t host_ptr, uint64_t bytes) {
+    if (!handle || !host_ptr) return -1;
+    __iris_std_gpu_wait();
+    IrisGpuBuffer *buf = (IrisGpuBuffer *)(uintptr_t)handle;
+    if (bytes > buf->size) bytes = buf->size;
+    if (buf->is_vk && g_iris_gpu.available) {
+        void *mapped = NULL;
+        if (g_iris_gpu.pfn_vkMapMemory(g_iris_gpu.device, buf->memory, 0, bytes, 0, &mapped) != VK_SUCCESS) {
+            return -1;
+        }
+        memcpy((void *)(uintptr_t)host_ptr, mapped, (size_t)bytes);
+        g_iris_gpu.pfn_vkUnmapMemory(g_iris_gpu.device, buf->memory);
+        return 0;
+    }
+    memcpy((void *)(uintptr_t)host_ptr, buf->host_fallback, (size_t)bytes);
+    return 0;
+}
+
+int32_t __iris_std_gpu_launch(const uint8_t *spirv, uint64_t spirv_bytes, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t buf_handle) {
+    if (!g_iris_gpu.initialized) __iris_std_gpu_init();
+    if (!g_iris_gpu.available || !spirv || spirv_bytes == 0 || !buf_handle) return -1;
+    IrisGpuBuffer *buf = (IrisGpuBuffer *)(uintptr_t)buf_handle;
+    if (!buf->is_vk) return -1;
+
+    __iris_std_gpu_wait();
+
+    VkShaderModuleCreateInfo smci = {0};
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = (size_t)spirv_bytes;
+    smci.pCode = (const uint32_t *)spirv;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (g_iris_gpu.pfn_vkCreateShaderModule(g_iris_gpu.device, &smci, NULL, &mod) != VK_SUCCESS) {
+        return -1;
+    }
+
+    VkComputePipelineCreateInfo cpci = {0};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = mod;
+    cpci.stage.pName = "main";
+    cpci.layout = g_iris_gpu.pipe_layout;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (g_iris_gpu.pfn_vkCreateComputePipelines(g_iris_gpu.device, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe) != VK_SUCCESS) {
+        g_iris_gpu.pfn_vkDestroyShaderModule(g_iris_gpu.device, mod, NULL);
+        return -1;
+    }
+
+    g_iris_gpu.pfn_vkResetDescriptorPool(g_iris_gpu.device, g_iris_gpu.desc_pool, 0);
+    VkDescriptorSetAllocateInfo dsai = {0};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = g_iris_gpu.desc_pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &g_iris_gpu.desc_layout;
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    if (g_iris_gpu.pfn_vkAllocateDescriptorSets(g_iris_gpu.device, &dsai, &dset) != VK_SUCCESS) {
+        g_iris_gpu.pfn_vkDestroyPipeline(g_iris_gpu.device, pipe, NULL);
+        g_iris_gpu.pfn_vkDestroyShaderModule(g_iris_gpu.device, mod, NULL);
+        return -1;
+    }
+
+    VkDescriptorBufferInfo dbi = {0};
+    dbi.buffer = buf->buffer;
+    dbi.offset = 0;
+    dbi.range = buf->size;
+    VkWriteDescriptorSet wds = {0};
+    wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wds.dstSet = dset;
+    wds.dstBinding = 0;
+    wds.descriptorCount = 1;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    wds.pBufferInfo = &dbi;
+    g_iris_gpu.pfn_vkUpdateDescriptorSets(g_iris_gpu.device, 1, &wds, 0, NULL);
+
+    g_iris_gpu.pfn_vkResetCommandBuffer(g_iris_gpu.cmd_buf, 0);
+    VkCommandBufferBeginInfo cbbi = {0};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    g_iris_gpu.pfn_vkBeginCommandBuffer(g_iris_gpu.cmd_buf, &cbbi);
+    g_iris_gpu.pfn_vkCmdBindPipeline(g_iris_gpu.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    g_iris_gpu.pfn_vkCmdBindDescriptorSets(g_iris_gpu.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, g_iris_gpu.pipe_layout, 0, 1, &dset, 0, NULL);
+    g_iris_gpu.pfn_vkCmdDispatch(g_iris_gpu.cmd_buf, gx ? gx : 1, gy ? gy : 1, gz ? gz : 1);
+    g_iris_gpu.pfn_vkEndCommandBuffer(g_iris_gpu.cmd_buf);
+
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g_iris_gpu.cmd_buf;
+    VkResult sr = g_iris_gpu.pfn_vkQueueSubmit(g_iris_gpu.queue, 1, &si, g_iris_gpu.fence);
+    if (sr == VK_SUCCESS) {
+        g_iris_gpu.fence_pending = 1;
+        g_iris_gpu.pending_pipe = pipe;
+        g_iris_gpu.pfn_vkDestroyShaderModule(g_iris_gpu.device, mod, NULL);
+        return 0;
+    } else {
+        g_iris_gpu.pfn_vkDestroyPipeline(g_iris_gpu.device, pipe, NULL);
+        g_iris_gpu.pfn_vkDestroyShaderModule(g_iris_gpu.device, mod, NULL);
+        return -1;
+    }
+}
+
+#else
+int32_t __iris_std_gpu_init(void) { return -1; }
+int32_t __iris_std_gpu_available(void) { return 0; }
+uint64_t __iris_std_gpu_alloc(uint64_t bytes) {
+    if (bytes == 0) bytes = 4;
+    return (uint64_t)(uintptr_t)calloc(1, (size_t)bytes);
+}
+void __iris_std_gpu_free(uint64_t handle) {
+    if (handle) free((void *)(uintptr_t)handle);
+}
+int32_t __iris_std_gpu_copy_to(uint64_t handle, uint64_t host_ptr, uint64_t bytes) {
+    if (!handle || !host_ptr) return -1;
+    memcpy((void *)(uintptr_t)handle, (const void *)(uintptr_t)host_ptr, (size_t)bytes);
+    return 0;
+}
+int32_t __iris_std_gpu_copy_from(uint64_t handle, uint64_t host_ptr, uint64_t bytes) {
+    if (!handle || !host_ptr) return -1;
+    memcpy((void *)(uintptr_t)host_ptr, (const void *)(uintptr_t)handle, (size_t)bytes);
+    return 0;
+}
+int32_t __iris_std_gpu_launch(const uint8_t *spirv, uint64_t spirv_bytes, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t buf_handle) {
+    (void)spirv; (void)spirv_bytes; (void)gx; (void)gy; (void)gz; (void)buf_handle;
+    return -1;
+}
+int32_t __iris_std_gpu_wait(void) { return 0; }
+#endif

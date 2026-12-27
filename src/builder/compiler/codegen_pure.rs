@@ -1009,6 +1009,32 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                         }
                     }
                 },
+                Part::DeviceMemoryAlloc(_name, size) => {
+                    let f = self.get_or_declare_std_function("__iris_std_gpu_alloc").unwrap();
+                    let sz = self.i64_type.const_int(size as u64, false);
+                    let call = builder.build_call(f, &[sz.into()], "gpu_alloc").unwrap();
+                    if let inkwell::values::ValueKind::Basic(v) = call.try_as_basic_value() {
+                        val_stack.push_int(v.into_int_value());
+                    }
+                },
+                Part::CopyToDevice(_name) => {
+                    let f = self.get_or_declare_std_function("__iris_std_gpu_copy_to").unwrap();
+                    let bytes = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let host_ptr = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let handle = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let _ = builder.build_call(f, &[handle.into(), host_ptr.into(), bytes.into()], "gpu_h2d");
+                },
+                Part::CopyFromDevice(_name) => {
+                    let f = self.get_or_declare_std_function("__iris_std_gpu_copy_from").unwrap();
+                    let bytes = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let host_ptr = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let handle = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let _ = builder.build_call(f, &[handle.into(), host_ptr.into(), bytes.into()], "gpu_d2h");
+                },
+                Part::KernelLaunch { .. } => {
+                    let f = self.get_or_declare_std_function("__iris_std_gpu_init").unwrap();
+                    let _ = builder.build_call(f, &[], "gpu_init");
+                },
                 Part::WorkgroupBarrier => {
                     builder.build_fence(inkwell::AtomicOrdering::AcquireRelease, false, "fence").ok();
                 },
