@@ -251,4 +251,86 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
             ee.get_function::<Func>(paper.name.as_str()).ok()
         }
     }
+
+    pub(crate) fn map_atomic_ordering(ord: crate::builder::part::MemoryOrdering) -> inkwell::AtomicOrdering {
+        use crate::builder::part::MemoryOrdering;
+        match ord {
+            MemoryOrdering::Relaxed => inkwell::AtomicOrdering::Monotonic,
+            MemoryOrdering::Acquire => inkwell::AtomicOrdering::Acquire,
+            MemoryOrdering::Release => inkwell::AtomicOrdering::Release,
+            MemoryOrdering::AcqRel => inkwell::AtomicOrdering::AcquireRelease,
+            MemoryOrdering::SeqCst => inkwell::AtomicOrdering::SequentiallyConsistent,
+        }
+    }
+
+    pub(crate) fn emit_region_alloc_inline(
+        &self,
+        builder: &inkwell::builder::Builder<'ctx>,
+        function: FunctionValue<'ctx>,
+        region: u32,
+        size: u64,
+        align: u16,
+    ) -> IntValue<'ctx> {
+        let ptr_type = self.context.ptr_type(AddressSpace::from(0));
+        let slab_ty = self.context.struct_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
+        let global_name = format!("__iris_tl_slab_r{}", region);
+        let slab_global = self.module.get_global(&global_name).unwrap_or_else(|| {
+            let g = self.module.add_global(slab_ty, None, &global_name);
+            g.set_initializer(&slab_ty.const_zero());
+            g.set_thread_local_mode(Some(inkwell::ThreadLocalMode::GeneralDynamicTLSModel));
+            g.set_linkage(inkwell::module::Linkage::Internal);
+            g
+        });
+
+        let a = (align.max(1) as u64).next_power_of_two();
+        let align_mask = self.i64_type.const_int(a - 1, false);
+        let not_mask = self.i64_type.const_int(!(a - 1), false);
+        let size_val = self.i64_type.const_int(size.max(8), false);
+        let align_val = self.i64_type.const_int(a, false);
+
+        let cur_ptr_slot = builder.build_struct_gep(slab_ty, slab_global.as_pointer_value(), 0, "slab_cur_slot").unwrap();
+        let end_ptr_slot = builder.build_struct_gep(slab_ty, slab_global.as_pointer_value(), 1, "slab_end_slot").unwrap();
+        let cur_p = builder.build_load(ptr_type, cur_ptr_slot, "slab_cur").unwrap().into_pointer_value();
+        let end_p = builder.build_load(ptr_type, end_ptr_slot, "slab_end").unwrap().into_pointer_value();
+        let cur_i = builder.build_ptr_to_int(cur_p, self.i64_type, "slab_cur_i").unwrap();
+        let end_i = builder.build_ptr_to_int(end_p, self.i64_type, "slab_end_i").unwrap();
+
+        let tmp_add = builder.build_int_add(cur_i, align_mask, "slab_align_add").unwrap();
+        let aligned = builder.build_and(tmp_add, not_mask, "slab_aligned").unwrap();
+        let next = builder.build_int_add(aligned, size_val, "slab_next").unwrap();
+        let fits = builder.build_int_compare(IntPredicate::ULE, next, end_i, "slab_fits").unwrap();
+
+        let fast_bb = self.context.append_basic_block(function, "region_fast");
+        let slow_bb = self.context.append_basic_block(function, "region_slow");
+        let merge_bb = self.context.append_basic_block(function, "region_merge");
+
+        builder.build_conditional_branch(fits, fast_bb, slow_bb).unwrap();
+
+        builder.position_at_end(fast_bb);
+        let next_p = builder.build_int_to_ptr(next, ptr_type, "slab_next_p").unwrap();
+        builder.build_store(cur_ptr_slot, next_p).unwrap();
+        builder.build_unconditional_branch(merge_bb).unwrap();
+
+        builder.position_at_end(slow_bb);
+        let grow_fn = self.get_or_declare_std_function("__iris_std_tls_slab_grow").unwrap();
+        let cold_id = inkwell::attributes::Attribute::get_named_enum_kind_id("cold");
+        if cold_id != 0 {
+            grow_fn.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(cold_id, 0));
+        }
+        let noinline_id = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
+        if noinline_id != 0 {
+            grow_fn.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(noinline_id, 0));
+        }
+        let slow_call = builder.build_call(grow_fn, &[slab_global.as_pointer_value().into(), size_val.into(), align_val.into()], "slab_grow_call").unwrap();
+        let slow_res = match slow_call.try_as_basic_value() {
+            inkwell::values::ValueKind::Basic(v) => v.into_int_value(),
+            _ => self.i64_type.const_int(0, false),
+        };
+        builder.build_unconditional_branch(merge_bb).unwrap();
+
+        builder.position_at_end(merge_bb);
+        let phi = builder.build_phi(self.i64_type, "region_ptr").unwrap();
+        phi.add_incoming(&[(&aligned, fast_bb), (&slow_res, slow_bb)]);
+        phi.as_basic_value().into_int_value()
+    }
 }

@@ -1,5 +1,19 @@
 use serde::{Deserialize, Serialize};
 
+pub const OWN_FLAG_ACYCLIC: u8       = 1 << 0;
+pub const OWN_FLAG_UNIQUE: u8        = 1 << 1;
+pub const OWN_FLAG_CYCLE_CAPABLE: u8 = 1 << 2;
+pub const OWN_FLAG_THREAD_SHARED: u8 = 1 << 3;
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryOrdering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum Part {
 
@@ -132,6 +146,9 @@ pub enum Part {
     AtomicAdd(Size),
     AtomicSub(Size),
     AtomicCas(Size),
+    AtomicLoad { size: Size, ordering: MemoryOrdering },
+    AtomicStore { size: Size, ordering: MemoryOrdering },
+    AtomicFence(MemoryOrdering),
     EnterMonitor,
     ExitMonitor,
     YieldThread,
@@ -180,6 +197,16 @@ pub enum Part {
     WorkgroupBarrier,
     AllocSharedMemory { name: String, size: usize },
     DeviceHeapAlloc { bytes: usize },
+
+    RegionEnter(u32),
+    RegionExit(u32),
+    RegionAlloc { region: u32, size: u64, align: u16 },
+    OwnAlloc { class_id: u16, flags: u8 },
+    OwnDup,
+    OwnReuse,
+    OwnDrop,
+    WeakRef,
+    WeakLoad,
 
     CallStd { name: String, args: Vec<Part> },
 }

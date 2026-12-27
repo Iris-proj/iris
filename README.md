@@ -77,7 +77,7 @@ The compiled CLI binary will be available at `target/release/iris`.
 ## Command Line Interface (CLI)
 
 ```bash
-Iris v0.2.2
+Iris v0.2.3
 Usage: iris <command> [<args>]
 
 Commands:

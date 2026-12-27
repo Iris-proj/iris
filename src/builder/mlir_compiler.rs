@@ -12,8 +12,7 @@ use melior::{
         block::BlockLike,
         operation::OperationLike,
         r#type::{FunctionType, IntegerType},
-        region::RegionLike,
-        Block, BlockRef, Location, Module, Region, Type, Value,
+        Block, BlockRef, Location, Module, Region, RegionLike, Type, Value, ValueLike,
     },
     Context, ExecutionEngine,
 };
@@ -70,7 +69,7 @@ impl<'c> MlirCompiler<'c> {
         let fn_name = StringAttribute::new(self.context, &paper.name);
 
         let region = Region::new();
-        let entry_block = region.append_block(Block::new(&[]));
+        let entry_block = region.append_block(Block::new(&[], &[]).unwrap());
 
         let mut lowerer = MlirFunctionLowerer::new(self.context, location);
         lowerer.lower_paper_body(&region, entry_block, paper)?;
@@ -92,8 +91,9 @@ impl<'c> MlirCompiler<'c> {
         &self,
         optimization_level: usize,
         shared_library_paths: &[&str],
-    ) -> ExecutionEngine {
+    ) -> Result<ExecutionEngine, String> {
         ExecutionEngine::new(&self.module, optimization_level, shared_library_paths, false, true)
+            .map_err(|e| format!("MLIR execution engine error: {:?}", e))
     }
 
     pub fn execute(
@@ -103,7 +103,7 @@ impl<'c> MlirCompiler<'c> {
         optimization_level: usize,
         shared_library_paths: &[&str],
     ) -> Result<(), String> {
-        let engine = self.create_execution_engine(optimization_level, shared_library_paths);
+        let engine = self.create_execution_engine(optimization_level, shared_library_paths)?;
         unsafe {
             engine
                 .invoke_packed(entry_func, arguments)
@@ -202,7 +202,7 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
 
         for part in &paper.parts {
             if let Part::Label(label_name) = part {
-                let block = region.append_block(Block::new(&[]));
+                let block = region.append_block(Block::new(&[], &[]).unwrap());
                 label_blocks.insert(label_name.clone(), block);
             }
         }
@@ -212,7 +212,7 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
                 Part::Label(label_name) => {
                     let next_block = *label_blocks.get(label_name).unwrap();
                     if current_block.terminator().is_none() {
-                        let br_op = cf::br(&next_block, &[], self.location);
+                        let br_op = unsafe { cf::br(&next_block, &[], self.location) };
                         current_block.append_operation(br_op);
                     }
                     current_block = next_block;
@@ -221,24 +221,26 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
                     let target_block = label_blocks
                         .get(target)
                         .ok_or_else(|| format!("Jump target label '{}' not found", target))?;
-                    let br_op = cf::br(target_block, &[], self.location);
+                    let br_op = unsafe { cf::br(target_block, &[], self.location) };
                     current_block.append_operation(br_op);
                 }
                 Part::JumpIfFalse(target) => {
                     let target_block = *label_blocks
                         .get(target)
                         .ok_or_else(|| format!("Jump target label '{}' not found", target))?;
-                    let fallthrough_block = region.append_block(Block::new(&[]));
+                    let fallthrough_block = region.append_block(Block::new(&[], &[]).unwrap());
                     let condition = self.pop_value()?;
-                    let cond_br_op = cf::cond_br(
-                        self.context,
-                        condition,
-                        &fallthrough_block,
-                        &target_block,
-                        &[],
-                        &[],
-                        self.location,
-                    );
+                    let cond_br_op = unsafe {
+                        cf::cond_br(
+                            self.context,
+                            condition,
+                            &fallthrough_block,
+                            &target_block,
+                            &[],
+                            &[],
+                            self.location,
+                        )
+                    };
                     current_block.append_operation(cond_br_op);
                     current_block = fallthrough_block;
                 }
@@ -246,17 +248,19 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
                     let target_block = *label_blocks
                         .get(target)
                         .ok_or_else(|| format!("Jump target label '{}' not found", target))?;
-                    let fallthrough_block = region.append_block(Block::new(&[]));
+                    let fallthrough_block = region.append_block(Block::new(&[], &[]).unwrap());
                     let condition = self.pop_value()?;
-                    let cond_br_op = cf::cond_br(
-                        self.context,
-                        condition,
-                        &target_block,
-                        &fallthrough_block,
-                        &[],
-                        &[],
-                        self.location,
-                    );
+                    let cond_br_op = unsafe {
+                        cf::cond_br(
+                            self.context,
+                            condition,
+                            &target_block,
+                            &fallthrough_block,
+                            &[],
+                            &[],
+                            self.location,
+                        )
+                    };
                     current_block.append_operation(cond_br_op);
                     current_block = fallthrough_block;
                 }
@@ -264,7 +268,7 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
                     let target_block = *label_blocks
                         .get(target)
                         .ok_or_else(|| format!("Jump target label '{}' not found", target))?;
-                    let fallthrough_block = region.append_block(Block::new(&[]));
+                    let fallthrough_block = region.append_block(Block::new(&[], &[]).unwrap());
                     let val = self.pop_value()?;
                     let zero_attr = IntegerAttribute::new(val.r#type(), 0);
                     let zero_op = arith::constant(self.context, zero_attr.into(), self.location);
@@ -273,15 +277,17 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
                     let cmp_op = arith::cmpi(self.context, CmpiPredicate::Eq, val, zero_val, self.location);
                     let is_null = current_block.append_operation(cmp_op).result(0).unwrap().into();
 
-                    let cond_br_op = cf::cond_br(
-                        self.context,
-                        is_null,
-                        &target_block,
-                        &fallthrough_block,
-                        &[],
-                        &[],
-                        self.location,
-                    );
+                    let cond_br_op = unsafe {
+                        cf::cond_br(
+                            self.context,
+                            is_null,
+                            &target_block,
+                            &fallthrough_block,
+                            &[],
+                            &[],
+                            self.location,
+                        )
+                    };
                     current_block.append_operation(cond_br_op);
                     current_block = fallthrough_block;
                 }
@@ -289,7 +295,7 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
                     let target_block = *label_blocks
                         .get(target)
                         .ok_or_else(|| format!("Jump target label '{}' not found", target))?;
-                    let fallthrough_block = region.append_block(Block::new(&[]));
+                    let fallthrough_block = region.append_block(Block::new(&[], &[]).unwrap());
                     let val = self.pop_value()?;
                     let zero_attr = IntegerAttribute::new(val.r#type(), 0);
                     let zero_op = arith::constant(self.context, zero_attr.into(), self.location);
@@ -298,15 +304,17 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
                     let cmp_op = arith::cmpi(self.context, CmpiPredicate::Ne, val, zero_val, self.location);
                     let is_non_null = current_block.append_operation(cmp_op).result(0).unwrap().into();
 
-                    let cond_br_op = cf::cond_br(
-                        self.context,
-                        is_non_null,
-                        &target_block,
-                        &fallthrough_block,
-                        &[],
-                        &[],
-                        self.location,
-                    );
+                    let cond_br_op = unsafe {
+                        cf::cond_br(
+                            self.context,
+                            is_non_null,
+                            &target_block,
+                            &fallthrough_block,
+                            &[],
+                            &[],
+                            self.location,
+                        )
+                    };
                     current_block.append_operation(cond_br_op);
                     current_block = fallthrough_block;
                 }
@@ -316,29 +324,35 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
                         .get(default)
                         .ok_or_else(|| format!("Default label '{}' not found", default))?;
                     let mut case_values = Vec::new();
-                    let mut case_destinations = Vec::new();
+                    let mut case_blocks = Vec::new();
+                    let mut case_operands = Vec::new();
 
                     for (val, target) in cases {
                         case_values.push(*val);
-                        let target_block = *label_blocks
+                        let target_block = label_blocks
                             .get(target)
                             .ok_or_else(|| format!("Case label '{}' not found", target))?;
-                        case_destinations.push((target_block, &[] as &[Value<'c, '_>]));
+                        case_blocks.push(&**target_block);
+                        case_operands.push(&[] as &[Value<'c, '_>]);
                     }
 
-                    let switch_op = cf::switch(
-                        self.context,
-                        &case_values,
-                        flag,
-                        flag.r#type(),
-                        (&default_block, &[]),
-                        &case_destinations,
-                        self.location,
-                    )
+                    let switch_op = unsafe {
+                        cf::switch(
+                            self.context,
+                            &case_values,
+                            flag,
+                            flag.r#type(),
+                            &default_block,
+                            &[],
+                            &case_blocks,
+                            &case_operands,
+                            self.location,
+                        )
+                    }
                     .map_err(|e| e.to_string())?;
 
                     current_block.append_operation(switch_op);
-                    current_block = region.append_block(Block::new(&[]));
+                    current_block = region.append_block(Block::new(&[], &[]).unwrap());
                 }
                 _ => {
                     self.lower_part(current_block, part)?;
@@ -596,7 +610,7 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
                 self.push_value(op_ref.result(0).map_err(|e| e.to_string())?.into());
             }
 
-            Part::UnaryMath(size, math_op) => {
+            Part::UnaryMath(_size, math_op) => {
                 let val = self.pop_value()?;
                 match math_op {
                     UnaryMathType::Abs => {
@@ -991,19 +1005,147 @@ impl<'c, 'a> MlirFunctionLowerer<'c, 'a> {
             Part::KernelLaunch { name, .. } => {
                 self.emit_runtime_call(block, &format!("iris_gpu_launch_{}", name), 0, false)?;
             }
-            Part::DeviceMemoryAlloc(name, size) => {
-                let size_ty = IntegerType::new(self.context, 64).into();
-                let size_attr = IntegerAttribute::new(size_ty, *size as i64);
-                let size_op = arith::constant(self.context, size_attr.into(), location);
-                let size_val = block.append_operation(size_op).result(0).unwrap().into();
-                self.push_value(size_val);
-                self.emit_runtime_call(block, &format!("iris_gpu_alloc_{}", name), 1, true)?;
+            Part::DeviceMemoryAlloc(_name, size) => {
+                let memref_ty = melior::ir::r#type::MemRefType::new(
+                    IntegerType::new(self.context, 8).into(),
+                    &[*size as i64],
+                    None,
+                    None,
+                );
+                let op = melior::ir::operation::OperationBuilder::new("gpu.alloc", location)
+                    .add_results(&[memref_ty.into()])
+                    .build()
+                    .map_err(|e| format!("Failed to build gpu.alloc op: {:?}", e))?;
+                let op_ref = block.append_operation(op);
+                self.push_value(op_ref.result(0).map_err(|e| e.to_string())?.into());
             }
-            Part::CopyToDevice(name) => {
-                self.emit_runtime_call(block, &format!("iris_gpu_copy_to_{}", name), 1, false)?;
+            Part::CopyToDevice(_name) => {
+                let src = self.pop_value()?;
+                let dst = self.pop_value()?;
+                let op = melior::ir::operation::OperationBuilder::new("gpu.memcpy", location)
+                    .add_operands(&[dst, src])
+                    .build()
+                    .map_err(|e| format!("Failed to build gpu.memcpy op: {:?}", e))?;
+                block.append_operation(op);
             }
-            Part::CopyFromDevice(name) => {
-                self.emit_runtime_call(block, &format!("iris_gpu_copy_from_{}", name), 1, false)?;
+            Part::CopyFromDevice(_name) => {
+                let dst = self.pop_value()?;
+                let src = self.pop_value()?;
+                let op = melior::ir::operation::OperationBuilder::new("gpu.memcpy", location)
+                    .add_operands(&[dst, src])
+                    .build()
+                    .map_err(|e| format!("Failed to build gpu.memcpy op: {:?}", e))?;
+                block.append_operation(op);
+            }
+
+            Part::RegionEnter(region) => {
+                let ty = IntegerType::new(self.context, 64).into();
+                let c = arith::constant(self.context, IntegerAttribute::new(ty, *region as i64).into(), location);
+                let v = block.append_operation(c).result(0).unwrap().into();
+                self.push_value(v);
+                self.emit_runtime_call(block, "__iris_std_region_enter", 1, true)?;
+            }
+            Part::RegionExit(region) => {
+                let ty = IntegerType::new(self.context, 64).into();
+                let c = arith::constant(self.context, IntegerAttribute::new(ty, *region as i64).into(), location);
+                let v = block.append_operation(c).result(0).unwrap().into();
+                self.push_value(v);
+                self.emit_runtime_call(block, "__iris_std_region_exit", 1, false)?;
+            }
+            Part::RegionAlloc { size, .. } => {
+                let ty = IntegerType::new(self.context, 64).into();
+                let c = arith::constant(self.context, IntegerAttribute::new(ty, *size as i64).into(), location);
+                let v = block.append_operation(c).result(0).unwrap().into();
+                self.push_value(v);
+                self.emit_runtime_call(block, "__iris_std_region_alloc", 1, true)?;
+            }
+            Part::OwnAlloc { .. } | Part::OwnReuse => {
+                self.emit_runtime_call(block, "__iris_std_own_alloc", 1, true)?;
+            }
+            Part::OwnDup => {
+                self.emit_runtime_call(block, "__iris_std_own_dup", 1, false)?;
+            }
+            Part::OwnDrop => {
+                self.emit_runtime_call(block, "__iris_std_own_drop", 1, false)?;
+            }
+            Part::WeakRef => {
+                self.emit_runtime_call(block, "__iris_std_weak_ref", 1, true)?;
+            }
+            Part::WeakLoad => {
+                self.emit_runtime_call(block, "__iris_std_weak_load", 1, true)?;
+            }
+            Part::AtomicLoad { .. } => {
+                self.emit_runtime_call(block, "iris_atomic_load", 1, true)?;
+            }
+            Part::AtomicStore { .. } => {
+                self.emit_runtime_call(block, "iris_atomic_store", 2, false)?;
+            }
+            Part::AtomicFence(_) => {
+                self.emit_runtime_call(block, "iris_atomic_fence", 0, false)?;
+            }
+            Part::WorkgroupBarrier => {
+                let op = melior::ir::operation::OperationBuilder::new("gpu.barrier", location)
+                    .build()
+                    .map_err(|e| format!("Failed to build gpu.barrier op: {:?}", e))?;
+                block.append_operation(op);
+            }
+            Part::AllocSharedMemory { size, .. } | Part::DeviceHeapAlloc { bytes: size } => {
+                let memref_ty = melior::ir::r#type::MemRefType::new(
+                    IntegerType::new(self.context, 8).into(),
+                    &[*size as i64],
+                    None,
+                    None,
+                );
+                let op = melior::ir::operation::OperationBuilder::new("memref.alloc", location)
+                    .add_results(&[memref_ty.into()])
+                    .build()
+                    .map_err(|e| format!("Failed to build memref.alloc op: {:?}", e))?;
+                let op_ref = block.append_operation(op);
+                self.push_value(op_ref.result(0).map_err(|e| e.to_string())?.into());
+            }
+            Part::VectorOp { lanes, .. } => {
+                let rhs = self.pop_value()?;
+                let lhs = self.pop_value()?;
+                let vec_ty = Type::vector(&[*lanes as u64], Type::float32(self.context));
+                let op = melior::ir::operation::OperationBuilder::new("arith.addf", location)
+                    .add_operands(&[lhs, rhs])
+                    .add_results(&[vec_ty.into()])
+                    .build()
+                    .map_err(|e| format!("Failed to build vector arith.addf op: {:?}", e))?;
+                let op_ref = block.append_operation(op);
+                self.push_value(op_ref.result(0).map_err(|e| e.to_string())?.into());
+            }
+            Part::VectorLoad { lanes, .. } => {
+                let base = self.pop_value()?;
+                let idx = arith::constant(
+                    self.context,
+                    IntegerAttribute::new(Type::index(self.context), 0).into(),
+                    location,
+                );
+                let idx_val = block.append_operation(idx).result(0).map_err(|e| e.to_string())?.into();
+                let vec_ty = Type::vector(&[*lanes as u64], Type::float32(self.context));
+                let op = melior::ir::operation::OperationBuilder::new("vector.load", location)
+                    .add_operands(&[base, idx_val])
+                    .add_results(&[vec_ty.into()])
+                    .build()
+                    .map_err(|e| format!("Failed to build vector.load op: {:?}", e))?;
+                let op_ref = block.append_operation(op);
+                self.push_value(op_ref.result(0).map_err(|e| e.to_string())?.into());
+            }
+            Part::VectorStore { .. } => {
+                let val = self.pop_value()?;
+                let base = self.pop_value()?;
+                let idx = arith::constant(
+                    self.context,
+                    IntegerAttribute::new(Type::index(self.context), 0).into(),
+                    location,
+                );
+                let idx_val = block.append_operation(idx).result(0).map_err(|e| e.to_string())?.into();
+                let op = melior::ir::operation::OperationBuilder::new("vector.store", location)
+                    .add_operands(&[val, base, idx_val])
+                    .build()
+                    .map_err(|e| format!("Failed to build vector.store op: {:?}", e))?;
+                block.append_operation(op);
             }
 
             Part::Label(_)

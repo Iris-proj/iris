@@ -96,8 +96,18 @@ impl IrisEngine {
     }
 
     pub(super) fn handle_free_object(&mut self) -> Result<(), EngineError> {
-
-        let _ = self.pop_stack()?;
+        let val = self.pop_stack()?;
+        #[cfg(debug_assertions)]
+        if let Value::Pointer(addr) = val {
+            if addr != 0 && !self.freed_ptrs.insert(addr) {
+                return Err(EngineError::InvalidOperand(format!(
+                    "Double-free detected on object pointer 0x{:x}",
+                    addr
+                )));
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = val;
         Ok(())
     }
 
@@ -192,41 +202,87 @@ impl IrisEngine {
     }
 
     pub(super) fn handle_atomic_add_int32(&mut self) -> Result<(), EngineError> {
+        use std::sync::atomic::{AtomicI32, Ordering};
         let b = self.pop_stack()?;
         let a = self.pop_stack()?;
-        if let (Value::I32(a_val), Value::I32(b_val)) = (a, b) {
-            self.stack.push(Value::I32(a_val.wrapping_add(b_val)));
-            Ok(())
-        } else {
-            Err(EngineError::TypeMismatch("Expected two I32 values for atomic add".to_string()))
+        match (a, b) {
+            (Value::Pointer(addr), Value::I32(delta)) if addr != 0 && addr % std::mem::align_of::<AtomicI32>() == 0 => {
+                self.check_not_freed(addr)?;
+                let cell = unsafe { &*(addr as *const AtomicI32) };
+                let prev = cell.fetch_add(delta, Ordering::SeqCst);
+                self.stack.push(Value::I32(prev));
+                Ok(())
+            }
+            (Value::I32(a_val), Value::I32(b_val)) => {
+                let cell = AtomicI32::new(a_val);
+                let prev = cell.fetch_add(b_val, Ordering::SeqCst);
+                self.stack.push(Value::I32(prev.wrapping_add(b_val)));
+                Ok(())
+            }
+            _ => Err(EngineError::TypeMismatch("Expected (Pointer|I32, I32) for atomic add".to_string())),
         }
     }
 
     pub(super) fn handle_atomic_subtract_int32(&mut self) -> Result<(), EngineError> {
+        use std::sync::atomic::{AtomicI32, Ordering};
         let b = self.pop_stack()?;
         let a = self.pop_stack()?;
-        if let (Value::I32(a_val), Value::I32(b_val)) = (a, b) {
-            self.stack.push(Value::I32(a_val.wrapping_sub(b_val)));
-            Ok(())
-        } else {
-            Err(EngineError::TypeMismatch("Expected two I32 values for atomic subtract".to_string()))
+        match (a, b) {
+            (Value::Pointer(addr), Value::I32(delta)) if addr != 0 && addr % std::mem::align_of::<AtomicI32>() == 0 => {
+                self.check_not_freed(addr)?;
+                let cell = unsafe { &*(addr as *const AtomicI32) };
+                let prev = cell.fetch_sub(delta, Ordering::SeqCst);
+                self.stack.push(Value::I32(prev));
+                Ok(())
+            }
+            (Value::I32(a_val), Value::I32(b_val)) => {
+                let cell = AtomicI32::new(a_val);
+                let prev = cell.fetch_sub(b_val, Ordering::SeqCst);
+                self.stack.push(Value::I32(prev.wrapping_sub(b_val)));
+                Ok(())
+            }
+            _ => Err(EngineError::TypeMismatch("Expected (Pointer|I32, I32) for atomic subtract".to_string())),
         }
     }
 
     pub(super) fn handle_atomic_compare_and_swap_int32(&mut self) -> Result<(), EngineError> {
+        use std::sync::atomic::{AtomicI32, Ordering};
         let expected = self.pop_stack()?;
         let new_val = self.pop_stack()?;
         let val = self.pop_stack()?;
-        if let (Value::I32(val), Value::I32(expected), Value::I32(new_val)) = (val, expected, new_val) {
-            if val == expected {
-                self.stack.push(Value::I32(new_val));
-            } else {
-                self.stack.push(Value::I32(val));
+        match (val, new_val, expected) {
+            (Value::Pointer(addr), Value::I32(new_v), Value::I32(exp_v))
+                if addr != 0 && addr % std::mem::align_of::<AtomicI32>() == 0 =>
+            {
+                self.check_not_freed(addr)?;
+                let cell = unsafe { &*(addr as *const AtomicI32) };
+                match cell.compare_exchange(exp_v, new_v, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(prev) => {
+                        self.stack.push(Value::I32(prev));
+                        self.stack.push(Value::Bool(true));
+                    }
+                    Err(actual) => {
+                        self.stack.push(Value::I32(actual));
+                        self.stack.push(Value::Bool(false));
+                    }
+                }
+                Ok(())
             }
-            self.stack.push(Value::Bool(val == expected));
-            Ok(())
-        } else {
-            Err(EngineError::TypeMismatch("Expected three I32 values for atomic compare and swap".to_string()))
+            (Value::I32(cur), Value::I32(new_v), Value::I32(exp_v)) => {
+                let cell = AtomicI32::new(cur);
+                match cell.compare_exchange(exp_v, new_v, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => {
+                        self.stack.push(Value::I32(new_v));
+                        self.stack.push(Value::Bool(true));
+                    }
+                    Err(actual) => {
+                        self.stack.push(Value::I32(actual));
+                        self.stack.push(Value::Bool(false));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(EngineError::TypeMismatch("Expected three values for atomic compare and swap".to_string())),
         }
     }
 
@@ -521,7 +577,15 @@ impl IrisEngine {
 
     pub(super) fn handle_alloc_stack_struct(&mut self) -> Result<(), EngineError> {
         let size = self.read_u16()? as usize;
-        self.stack.push(Value::RawMemory(Rc::new(RefCell::new(vec![0u8; size.max(16)]))));
+        let alloc_size = size.max(16);
+        let ptr = self.data_stack_alloc(0, alloc_size, 8);
+        let addr = ptr as usize;
+        #[cfg(debug_assertions)]
+        self.freed_ptrs.remove(&addr);
+        unsafe {
+            std::ptr::write_bytes(ptr, 0, alloc_size);
+        }
+        self.stack.push(Value::Pointer(addr));
         Ok(())
     }
 
@@ -535,33 +599,52 @@ impl IrisEngine {
         let offset = self.read_u16()? as usize;
         let size_code = self.read_byte()?;
         let target = self.pop_stack()?;
-        if let Value::RawMemory(mem) = target {
-            let bytes = mem.borrow();
-            match size_code {
-                8 => {
-                    let v = bytes.get(offset).copied().unwrap_or(0);
-                    self.stack.push(Value::I8(v as i8));
+        match target {
+            Value::Pointer(addr) => {
+                self.check_not_freed(addr)?;
+                let sz = (size_code as usize / 8).max(1);
+                if cfg!(debug_assertions) && !self.is_valid_data_stack_ptr(addr + offset, sz) {
+                    return Err(EngineError::IndexOutOfBounds);
                 }
-                16 => {
-                    let slice = bytes.get(offset..offset + 2).unwrap_or(&[0, 0]);
-                    let v = i16::from_le_bytes(slice.try_into().unwrap());
-                    self.stack.push(Value::I16(v));
+                let ptr = (addr + offset) as *const u8;
+                unsafe {
+                    match size_code {
+                        8 => self.stack.push(Value::I8(std::ptr::read_unaligned(ptr as *const i8))),
+                        16 => self.stack.push(Value::I16(std::ptr::read_unaligned(ptr as *const i16))),
+                        32 => self.stack.push(Value::I32(std::ptr::read_unaligned(ptr as *const i32))),
+                        64 => self.stack.push(Value::I64(std::ptr::read_unaligned(ptr as *const i64))),
+                        _ => self.stack.push(Value::I32(0)),
+                    }
                 }
-                32 => {
-                    let slice = bytes.get(offset..offset + 4).unwrap_or(&[0, 0, 0, 0]);
-                    let v = i32::from_le_bytes(slice.try_into().unwrap());
-                    self.stack.push(Value::I32(v));
-                }
-                64 => {
-                    let slice = bytes.get(offset..offset + 8).unwrap_or(&[0, 0, 0, 0, 0, 0, 0, 0]);
-                    let v = i64::from_le_bytes(slice.try_into().unwrap());
-                    self.stack.push(Value::I64(v));
-                }
-                _ => self.stack.push(Value::I32(0)),
+                Ok(())
             }
-            Ok(())
-        } else {
-            Err(EngineError::TypeMismatch("GetStructField expected RawMemory".into()))
+            Value::RawMemory(mem) => {
+                let bytes = mem.borrow();
+                match size_code {
+                    8 => {
+                        let v = bytes.get(offset).copied().unwrap_or(0);
+                        self.stack.push(Value::I8(v as i8));
+                    }
+                    16 => {
+                        let slice = bytes.get(offset..offset + 2).unwrap_or(&[0, 0]);
+                        let v = i16::from_le_bytes(slice.try_into().unwrap());
+                        self.stack.push(Value::I16(v));
+                    }
+                    32 => {
+                        let slice = bytes.get(offset..offset + 4).unwrap_or(&[0, 0, 0, 0]);
+                        let v = i32::from_le_bytes(slice.try_into().unwrap());
+                        self.stack.push(Value::I32(v));
+                    }
+                    64 => {
+                        let slice = bytes.get(offset..offset + 8).unwrap_or(&[0, 0, 0, 0, 0, 0, 0, 0]);
+                        let v = i64::from_le_bytes(slice.try_into().unwrap());
+                        self.stack.push(Value::I64(v));
+                    }
+                    _ => self.stack.push(Value::I32(0)),
+                }
+                Ok(())
+            }
+            _ => Err(EngineError::TypeMismatch("GetStructField expected RawMemory or Pointer".into())),
         }
     }
 
@@ -570,24 +653,45 @@ impl IrisEngine {
         let size_code = self.read_byte()?;
         let val = self.pop_stack()?;
         let target = self.peek_stack(0)?.clone();
-        if let Value::RawMemory(mem) = target {
-            let mut bytes = mem.borrow_mut();
-            let sz = (size_code as usize / 8).max(1);
-            if bytes.len() < offset + sz {
-                bytes.resize(offset + sz, 0);
+        match target {
+            Value::Pointer(addr) => {
+                self.check_not_freed(addr)?;
+                let sz = (size_code as usize / 8).max(1);
+                if cfg!(debug_assertions) && !self.is_valid_data_stack_ptr(addr + offset, sz) {
+                    return Err(EngineError::IndexOutOfBounds);
+                }
+                let ptr = (addr + offset) as *mut u8;
+                unsafe {
+                    match val {
+                        Value::I8(v) => std::ptr::write_unaligned(ptr as *mut i8, v),
+                        Value::I16(v) => std::ptr::write_unaligned(ptr as *mut i16, v),
+                        Value::I32(v) => std::ptr::write_unaligned(ptr as *mut i32, v),
+                        Value::I64(v) => std::ptr::write_unaligned(ptr as *mut i64, v),
+                        Value::F32(v) => std::ptr::write_unaligned(ptr as *mut f32, v),
+                        Value::F64(v) => std::ptr::write_unaligned(ptr as *mut f64, v),
+                        _ => {}
+                    }
+                }
+                Ok(())
             }
-            match val {
-                Value::I8(v) => bytes[offset] = v as u8,
-                Value::I16(v) => bytes[offset..offset + 2].copy_from_slice(&v.to_le_bytes()),
-                Value::I32(v) => bytes[offset..offset + 4].copy_from_slice(&v.to_le_bytes()),
-                Value::I64(v) => bytes[offset..offset + 8].copy_from_slice(&v.to_le_bytes()),
-                Value::F32(v) => bytes[offset..offset + 4].copy_from_slice(&v.to_le_bytes()),
-                Value::F64(v) => bytes[offset..offset + 8].copy_from_slice(&v.to_le_bytes()),
-                _ => {}
+            Value::RawMemory(mem) => {
+                let mut bytes = mem.borrow_mut();
+                let sz = (size_code as usize / 8).max(1);
+                if bytes.len() < offset + sz {
+                    bytes.resize(offset + sz, 0);
+                }
+                match val {
+                    Value::I8(v) => bytes[offset] = v as u8,
+                    Value::I16(v) => bytes[offset..offset + 2].copy_from_slice(&v.to_le_bytes()),
+                    Value::I32(v) => bytes[offset..offset + 4].copy_from_slice(&v.to_le_bytes()),
+                    Value::I64(v) => bytes[offset..offset + 8].copy_from_slice(&v.to_le_bytes()),
+                    Value::F32(v) => bytes[offset..offset + 4].copy_from_slice(&v.to_le_bytes()),
+                    Value::F64(v) => bytes[offset..offset + 8].copy_from_slice(&v.to_le_bytes()),
+                    _ => {}
+                }
+                Ok(())
             }
-            Ok(())
-        } else {
-            Err(EngineError::TypeMismatch("SetStructField expected RawMemory".into()))
+            _ => Err(EngineError::TypeMismatch("SetStructField expected RawMemory or Pointer".into())),
         }
     }
 
@@ -609,7 +713,18 @@ impl IrisEngine {
     }
 
     pub(super) fn handle_free_raw(&mut self) -> Result<(), EngineError> {
-        let _ = self.pop_stack()?;
+        let val = self.pop_stack()?;
+        #[cfg(debug_assertions)]
+        if let Value::Pointer(addr) = val {
+            if addr != 0 && !self.freed_ptrs.insert(addr) {
+                return Err(EngineError::InvalidOperand(format!(
+                    "Double-free detected on raw pointer 0x{:x}",
+                    addr
+                )));
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = val;
         Ok(())
     }
 

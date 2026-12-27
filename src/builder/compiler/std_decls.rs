@@ -60,6 +60,33 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
             "__iris_std_stack_reset" => {
                 void_type.fn_type(&[i8_type.into()], false)
             }
+            "__iris_std_free" | "__iris_std_own_dup" | "__iris_std_own_drop" => {
+                void_type.fn_type(&[i64_type.into()], false)
+            }
+            "__iris_std_region_enter" => {
+                i64_type.fn_type(&[self.i16_type.into()], false)
+            }
+            "__iris_std_region_alloc" => {
+                i64_type.fn_type(&[self.i16_type.into(), i64_type.into(), self.i16_type.into()], false)
+            }
+            "__iris_std_region_exit" => {
+                void_type.fn_type(&[self.i16_type.into()], false)
+            }
+            "__iris_std_own_alloc" => {
+                i64_type.fn_type(&[self.i16_type.into(), i8_type.into(), i64_type.into()], false)
+            }
+            "__iris_std_own_reuse" => {
+                i64_type.fn_type(&[i64_type.into(), self.i16_type.into(), i8_type.into(), i64_type.into()], false)
+            }
+            "__iris_std_weak_ref" | "__iris_std_weak_load" => {
+                i64_type.fn_type(&[i64_type.into()], false)
+            }
+            "__iris_std_collect_cycles" => {
+                i64_type.fn_type(&[], false)
+            }
+            "__iris_std_slab_grow" | "__iris_std_tls_slab_grow" => {
+                i64_type.fn_type(&[ptr_type.into(), i64_type.into(), i64_type.into()], false)
+            }
             "__iris_std_vec_alloc" => {
                 i64_type.fn_type(&[i64_type.into(), i64_type.into()], false)
             }

@@ -35,6 +35,19 @@ extern "C" {
     pub fn __iris_std_stack_top(stack_id: u8) -> u64;
     pub fn __iris_std_stack_set_top(stack_id: u8, target_top: u64);
     pub fn __iris_std_stack_reset(stack_id: u8);
+    pub fn __iris_std_free(ptr: u64);
+    pub fn __iris_std_region_enter(region_id: u16) -> u64;
+    pub fn __iris_std_region_alloc(region_id: u16, size: u64, align: u16) -> u64;
+    pub fn __iris_std_region_exit(region_id: u16);
+    pub fn __iris_std_own_alloc(class_id: u16, flags: u8, payload_bytes: usize) -> u64;
+    pub fn __iris_std_own_dup(ptr: u64);
+    pub fn __iris_std_own_drop(ptr: u64);
+    pub fn __iris_std_own_reuse(ptr: u64, class_id: u16, flags: u8, payload_bytes: usize) -> u64;
+    pub fn __iris_std_weak_ref(target_ptr: u64) -> u64;
+    pub fn __iris_std_weak_load(weak_ptr: u64) -> u64;
+    pub fn __iris_std_collect_cycles() -> usize;
+    pub fn __iris_std_slab_grow(slab_ptr: *mut std::ffi::c_void, size: usize, align: usize) -> u64;
+    pub fn __iris_std_tls_slab_grow(inline_slab_ptr: *mut std::ffi::c_void, size: usize, align: usize) -> u64;
 
     pub fn __iris_std_vec_alloc(elem_size: usize, initial_cap: usize) -> u64;
     pub fn __iris_std_vec_push(vec_ptr: u64, val: u64);
@@ -205,6 +218,19 @@ pub fn get_iris_std_symbols() -> Vec<(&'static str, usize)> {
         ("__iris_std_stack_top", __iris_std_stack_top as *const () as usize),
         ("__iris_std_stack_set_top", __iris_std_stack_set_top as *const () as usize),
         ("__iris_std_stack_reset", __iris_std_stack_reset as *const () as usize),
+        ("__iris_std_free", __iris_std_free as *const () as usize),
+        ("__iris_std_region_enter", __iris_std_region_enter as *const () as usize),
+        ("__iris_std_region_alloc", __iris_std_region_alloc as *const () as usize),
+        ("__iris_std_region_exit", __iris_std_region_exit as *const () as usize),
+        ("__iris_std_own_alloc", __iris_std_own_alloc as *const () as usize),
+        ("__iris_std_own_dup", __iris_std_own_dup as *const () as usize),
+        ("__iris_std_own_drop", __iris_std_own_drop as *const () as usize),
+        ("__iris_std_own_reuse", __iris_std_own_reuse as *const () as usize),
+        ("__iris_std_weak_ref", __iris_std_weak_ref as *const () as usize),
+        ("__iris_std_weak_load", __iris_std_weak_load as *const () as usize),
+        ("__iris_std_collect_cycles", __iris_std_collect_cycles as *const () as usize),
+        ("__iris_std_slab_grow", __iris_std_slab_grow as *const () as usize),
+        ("__iris_std_tls_slab_grow", __iris_std_tls_slab_grow as *const () as usize),
 
         ("__iris_std_vec_alloc", __iris_std_vec_alloc as *const () as usize),
         ("__iris_std_vec_push", __iris_std_vec_push as *const () as usize),

@@ -40,17 +40,88 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 self.context.create_enum_attribute(nofree_id, 0),
             );
         }
+        match paper.inline_hint {
+            crate::builder::paper::InlineHint::AlwaysInline => {
+                let id = inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
+                if id != 0 {
+                    function.add_attribute(
+                        inkwell::attributes::AttributeLoc::Function,
+                        self.context.create_enum_attribute(id, 0),
+                    );
+                }
+            }
+            crate::builder::paper::InlineHint::NeverInline => {
+                let id = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
+                if id != 0 {
+                    function.add_attribute(
+                        inkwell::attributes::AttributeLoc::Function,
+                        self.context.create_enum_attribute(id, 0),
+                    );
+                }
+            }
+            crate::builder::paper::InlineHint::Cold => {
+                let id = inkwell::attributes::Attribute::get_named_enum_kind_id("cold");
+                if id != 0 {
+                    function.add_attribute(
+                        inkwell::attributes::AttributeLoc::Function,
+                        self.context.create_enum_attribute(id, 0),
+                    );
+                }
+            }
+            crate::builder::paper::InlineHint::Default => {}
+        }
         function.set_call_conventions(inkwell::llvm_sys::LLVMCallConv::LLVMFastCallConv as u32);
 
         for i in 0..function.count_params() {
             let param = function.get_nth_param(i).unwrap();
             if param.is_pointer_value() {
-                let noalias_id = inkwell::attributes::Attribute::get_named_enum_kind_id("noalias");
-                if noalias_id != 0 {
-                    function.add_attribute(
-                        inkwell::attributes::AttributeLoc::Param(i),
-                        self.context.create_enum_attribute(noalias_id, 0),
-                    );
+                let meta_opt = paper.mem_meta.get(i as usize);
+                if meta_opt.map_or(true, |m| m.noalias) {
+                    let noalias_id = inkwell::attributes::Attribute::get_named_enum_kind_id("noalias");
+                    if noalias_id != 0 {
+                        function.add_attribute(
+                            inkwell::attributes::AttributeLoc::Param(i),
+                            self.context.create_enum_attribute(noalias_id, 0),
+                        );
+                    }
+                }
+                if let Some(m) = meta_opt {
+                    if m.nonnull {
+                        let id = inkwell::attributes::Attribute::get_named_enum_kind_id("nonnull");
+                        if id != 0 {
+                            function.add_attribute(
+                                inkwell::attributes::AttributeLoc::Param(i),
+                                self.context.create_enum_attribute(id, 0),
+                            );
+                        }
+                    }
+                    if m.readonly {
+                        let id = inkwell::attributes::Attribute::get_named_enum_kind_id("readonly");
+                        if id != 0 {
+                            function.add_attribute(
+                                inkwell::attributes::AttributeLoc::Param(i),
+                                self.context.create_enum_attribute(id, 0),
+                            );
+                        }
+                    }
+                    if m.align > 0 {
+                        let id = inkwell::attributes::Attribute::get_named_enum_kind_id("align");
+                        if id != 0 {
+                            function.add_attribute(
+                                inkwell::attributes::AttributeLoc::Param(i),
+                                self.context.create_enum_attribute(id, m.align as u64),
+                            );
+                        }
+                    }
+                    if let Some(bytes) = m.dereferenceable_bytes {
+                        let id = inkwell::attributes::Attribute::get_named_enum_kind_id("dereferenceable");
+                        if id != 0 {
+                            function.add_attribute(
+                                inkwell::attributes::AttributeLoc::Param(i),
+                                self.context.create_enum_attribute(id, bytes),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -558,7 +629,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     let base = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                     let base_ptr = builder.build_int_to_ptr(base, self.context.ptr_type(AddressSpace::from(0)), "base_ptr").unwrap();
                     let offset_val = self.i64_type.const_int(offset as u64, false);
-                    let field_ptr = unsafe { builder.build_gep(self.i8_type, base_ptr, &[offset_val], "gep").unwrap() };
+                    let field_ptr = unsafe { builder.build_in_bounds_gep(self.i8_type, base_ptr, &[offset_val], "gep").unwrap() };
                     let ty = match size {
                         Size::S8 => self.i8_type,
                         Size::S16 => self.i16_type,
@@ -946,6 +1017,142 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     let alloca = builder.build_alloca(array_ty, "shared_mem").unwrap();
                     let ptr_int = builder.build_ptr_to_int(alloca, self.i64_type, "shared_ptr").unwrap();
                     val_stack.push_int(ptr_int);
+                },
+                Part::RegionEnter(region) => {
+                    let f = self.get_or_declare_std_function("__iris_std_region_enter").unwrap();
+                    let rid = self.i16_type.const_int(region as u64, false);
+                    let _ = builder.build_call(f, &[rid.into()], "region_enter");
+                },
+                Part::RegionExit(region) => {
+                    let f = self.get_or_declare_std_function("__iris_std_region_exit").unwrap();
+                    let rid = self.i16_type.const_int(region as u64, false);
+                    let _ = builder.build_call(f, &[rid.into()], "region_exit");
+                },
+                Part::RegionAlloc { region, size, align } => {
+                    let ptr_int = self.emit_region_alloc_inline(&builder, function, region, size, align);
+                    val_stack.push_int(ptr_int);
+                },
+                Part::OwnAlloc { class_id, flags } => {
+                    let f = self.get_or_declare_std_function("__iris_std_own_alloc").unwrap();
+                    let cid = self.i16_type.const_int(class_id as u64, false);
+                    let fl = self.i8_type.const_int(flags as u64, false);
+                    let sz = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(64, false));
+                    let sz64 = if sz.get_type() == self.i64_type { sz } else { builder.build_int_z_extend(sz, self.i64_type, "own_sz64").unwrap() };
+                    let call = builder.build_call(f, &[cid.into(), fl.into(), sz64.into()], "own_alloc").unwrap();
+                    if let inkwell::values::ValueKind::Basic(v) = call.try_as_basic_value() {
+                        val_stack.push_int(v.into_int_value());
+                    }
+                },
+                Part::OwnDup => {
+                    if let Some(p) = val_stack.ints.last().copied() {
+                        let f = self.get_or_declare_std_function("__iris_std_own_dup").unwrap();
+                        let _ = builder.build_call(f, &[p.into()], "own_dup");
+                    }
+                },
+                Part::OwnDrop => {
+                    if let Some(p) = val_stack.pop_int() {
+                        let f = self.get_or_declare_std_function("__iris_std_own_drop").unwrap();
+                        let _ = builder.build_call(f, &[p.into()], "own_drop");
+                    }
+                },
+                Part::OwnReuse => {
+                    if let Some(p) = val_stack.pop_int() {
+                        let f = self.get_or_declare_std_function("__iris_std_own_reuse").unwrap();
+                        let cid = self.i16_type.const_int(1, false);
+                        let fl = self.i8_type.const_int(crate::builder::part::OWN_FLAG_ACYCLIC as u64, false);
+                        let sz = self.i64_type.const_int(64, false);
+                        let call = builder.build_call(f, &[p.into(), cid.into(), fl.into(), sz.into()], "own_reuse").unwrap();
+                        if let inkwell::values::ValueKind::Basic(v) = call.try_as_basic_value() {
+                            val_stack.push_int(v.into_int_value());
+                        }
+                    }
+                },
+                Part::WeakRef => {
+                    if let Some(p) = val_stack.pop_int() {
+                        let f = self.get_or_declare_std_function("__iris_std_weak_ref").unwrap();
+                        let call = builder.build_call(f, &[p.into()], "weak_ref").unwrap();
+                        if let inkwell::values::ValueKind::Basic(v) = call.try_as_basic_value() {
+                            val_stack.push_int(v.into_int_value());
+                        }
+                    }
+                },
+                Part::WeakLoad => {
+                    if let Some(w) = val_stack.pop_int() {
+                        let f = self.get_or_declare_std_function("__iris_std_weak_load").unwrap();
+                        let call = builder.build_call(f, &[w.into()], "weak_load").unwrap();
+                        if let inkwell::values::ValueKind::Basic(v) = call.try_as_basic_value() {
+                            val_stack.push_int(v.into_int_value());
+                        }
+                    }
+                },
+                Part::AtomicAdd(size) => {
+                    if val_stack.ints.len() >= 2 {
+                        let delta = val_stack.pop_int().unwrap();
+                        let addr = val_stack.pop_int().unwrap();
+                        let ty = match size { Size::S8 => self.i8_type, Size::S16 => self.i16_type, Size::S32 => self.i32_type, _ => self.i64_type };
+                        let p = builder.build_int_to_ptr(addr, ptr_type, "atm_ptr").unwrap();
+                        let dv = if delta.get_type() == ty { delta } else if delta.get_type().get_bit_width() < ty.get_bit_width() { builder.build_int_s_extend(delta, ty, "atm_ext").unwrap() } else { builder.build_int_truncate(delta, ty, "atm_trc").unwrap() };
+                        if let Ok(prev) = builder.build_atomicrmw(inkwell::AtomicRMWBinOp::Add, p, dv, inkwell::AtomicOrdering::SequentiallyConsistent) {
+                            let ext = if ty == self.i64_type { prev } else { builder.build_int_s_extend(prev, self.i64_type, "atm_res").unwrap() };
+                            val_stack.push_int(ext);
+                        }
+                    }
+                },
+                Part::AtomicSub(size) => {
+                    if val_stack.ints.len() >= 2 {
+                        let delta = val_stack.pop_int().unwrap();
+                        let addr = val_stack.pop_int().unwrap();
+                        let ty = match size { Size::S8 => self.i8_type, Size::S16 => self.i16_type, Size::S32 => self.i32_type, _ => self.i64_type };
+                        let p = builder.build_int_to_ptr(addr, ptr_type, "atm_ptr").unwrap();
+                        let dv = if delta.get_type() == ty { delta } else if delta.get_type().get_bit_width() < ty.get_bit_width() { builder.build_int_s_extend(delta, ty, "atm_ext").unwrap() } else { builder.build_int_truncate(delta, ty, "atm_trc").unwrap() };
+                        if let Ok(prev) = builder.build_atomicrmw(inkwell::AtomicRMWBinOp::Sub, p, dv, inkwell::AtomicOrdering::SequentiallyConsistent) {
+                            let ext = if ty == self.i64_type { prev } else { builder.build_int_s_extend(prev, self.i64_type, "atm_res").unwrap() };
+                            val_stack.push_int(ext);
+                        }
+                    }
+                },
+                Part::AtomicCas(size) => {
+                    if val_stack.ints.len() >= 3 {
+                        let new_v = val_stack.pop_int().unwrap();
+                        let exp_v = val_stack.pop_int().unwrap();
+                        let addr = val_stack.pop_int().unwrap();
+                        let ty = match size { Size::S8 => self.i8_type, Size::S16 => self.i16_type, Size::S32 => self.i32_type, _ => self.i64_type };
+                        let p = builder.build_int_to_ptr(addr, ptr_type, "cas_ptr").unwrap();
+                        let ev = if exp_v.get_type() == ty { exp_v } else { builder.build_int_truncate(exp_v, ty, "cas_e").unwrap() };
+                        let nv = if new_v.get_type() == ty { new_v } else { builder.build_int_truncate(new_v, ty, "cas_n").unwrap() };
+                        if let Ok(res) = builder.build_cmpxchg(p, ev, nv, inkwell::AtomicOrdering::SequentiallyConsistent, inkwell::AtomicOrdering::SequentiallyConsistent) {
+                            let ok = builder.build_extract_value(res, 1, "cas_ok").unwrap().into_int_value();
+                            val_stack.push_int(ok);
+                        }
+                    }
+                },
+                Part::AtomicLoad { size, ordering } => {
+                    if let Some(addr) = val_stack.pop_int() {
+                        let ty = match size { Size::S8 => self.i8_type, Size::S16 => self.i16_type, Size::S32 => self.i32_type, _ => self.i64_type };
+                        let p = builder.build_int_to_ptr(addr, ptr_type, "aload_ptr").unwrap();
+                        let ld = builder.build_load(ty, p, "aload").unwrap();
+                        if let Some(inst) = ld.as_instruction_value() {
+                            let _ = inst.set_atomic_ordering(Self::map_atomic_ordering(ordering));
+                        }
+                        let iv = ld.into_int_value();
+                        let ext = if ty == self.i64_type { iv } else { builder.build_int_z_extend(iv, self.i64_type, "aload_ext").unwrap() };
+                        val_stack.push_int(ext);
+                    }
+                },
+                Part::AtomicStore { size, ordering } => {
+                    if val_stack.ints.len() >= 2 {
+                        let val = val_stack.pop_int().unwrap();
+                        let addr = val_stack.pop_int().unwrap();
+                        let ty = match size { Size::S8 => self.i8_type, Size::S16 => self.i16_type, Size::S32 => self.i32_type, _ => self.i64_type };
+                        let p = builder.build_int_to_ptr(addr, ptr_type, "astore_ptr").unwrap();
+                        let vt = if val.get_type() == ty { val } else if val.get_type().get_bit_width() < ty.get_bit_width() { builder.build_int_z_extend(val, ty, "astore_ext").unwrap() } else { builder.build_int_truncate(val, ty, "astore_trc").unwrap() };
+                        if let Ok(st) = builder.build_store(p, vt) {
+                            let _ = st.set_atomic_ordering(Self::map_atomic_ordering(ordering));
+                        }
+                    }
+                },
+                Part::AtomicFence(ordering) => {
+                    let _ = builder.build_fence(Self::map_atomic_ordering(ordering), false, "afence");
                 },
                 Part::Call(name, args) | Part::CallStd { name, args } => {
                     let func_opt = self.get_or_declare_std_function(&name)
