@@ -170,6 +170,14 @@ uint64_t __iris_std_io_file_read_line(uint64_t f_tbl);
 size_t   __iris_std_sys_args_count(void);
 uint64_t __iris_std_sys_args_get(size_t index);
 void     __iris_std_sys_exit(int32_t code);
+int32_t  __iris_std_gpu_init(void);
+int32_t  __iris_std_gpu_available(void);
+uint64_t __iris_std_gpu_alloc(uint64_t bytes);
+void     __iris_std_gpu_free(uint64_t handle);
+int32_t  __iris_std_gpu_copy_to(uint64_t handle, uint64_t host_ptr, uint64_t bytes);
+int32_t  __iris_std_gpu_copy_from(uint64_t handle, uint64_t host_ptr, uint64_t bytes);
+int32_t  __iris_std_gpu_launch(const uint8_t *spirv, uint64_t spirv_bytes, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t buf_handle);
+int32_t  __iris_std_gpu_wait(void);
 #ifdef __cplusplus
 }
 #endif

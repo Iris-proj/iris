@@ -203,8 +203,8 @@ fn collect_and_classify_allocs(parts: &[Part]) -> Vec<AllocSite> {
                             parts.get(j + 1),
                             Some(Part::SetStructField { .. }) | Some(Part::StorePtr(_))
                         ) {
-                            // Conservative escape check: storing a region pointer into another
-                            // object/address whose lifetime may exceed this region promotes it.
+                            
+                            
                             escape = EscapeKind::Escaping;
                         }
                     }
