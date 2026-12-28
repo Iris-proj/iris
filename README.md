@@ -58,7 +58,7 @@ flowchart TD
 ### Requirements
 
 - **Rust** (Edition 2021, MSRV 1.70+)
-- **LLVM** (v22 or compatible with `llvm-sys` / `inkwell`)
+- **LLVM** (v23 or compatible with `llvm-sys` / `inkwell`)
 - **Vulkan SDK** (Optional, required for hardware GPU compute dispatch via `ash`)
 - Standard C compiler / linker (`cc`, `clang`, or `gcc`) for linking native executables
 
