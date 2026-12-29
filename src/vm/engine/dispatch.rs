@@ -390,7 +390,7 @@ impl IrisEngine {
                 },
                 OpCode::Print => {
                     if let Ok(val) = self.pop_stack() {
-                        println!("{:?}", val);
+                        crate::vm::gpu::print_vm_value(&val);
                     }
                 }
                 OpCode::Add => self.handle_add_generic()?,
@@ -455,7 +455,9 @@ impl IrisEngine {
         let context = inkwell::context::Context::create();
         let module = context.create_module(&paper.name);
         let rfc = crate::builder::compiler::RuntimeFunctionCompiler::new(&context, module);
-        let chunk = rfc.ivm_compile(paper.clone()).ok_or_else(|| EngineError::InvalidOperand("Failed to compile Paper to bytecode".into()))?;
+        let chunk = rfc
+            .ivm_compile_with_structs(paper.clone(), &self.struct_sizes)
+            .ok_or_else(|| EngineError::InvalidOperand("Failed to compile Paper to bytecode".into()))?;
 
         let function = Rc::new(Function::new_bytecode(paper.name.clone(), 0, chunk.code, chunk.constants));
         self.stack.push(Value::I64(self.global_id as i64));

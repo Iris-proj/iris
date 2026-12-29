@@ -78,6 +78,69 @@ fn value_to_numeric(value: &Value) -> Option<Numeric> {
     }
 }
 
+pub const DATA_STACK_RESERVE_BYTES: usize = 256 * 1024 * 1024;
+
+pub struct MmapStack {
+    ptr: *mut u8,
+    len: usize,
+    #[cfg(not(unix))]
+    _backing: Vec<u8>,
+}
+
+impl MmapStack {
+    pub fn new(reserve_bytes: usize) -> Self {
+        #[cfg(unix)]
+        unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                reserve_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            );
+            if ptr == libc::MAP_FAILED {
+                panic!("mmap failed while reserving {reserve_bytes} bytes for Iris data stack");
+            }
+            Self {
+                ptr: ptr as *mut u8,
+                len: reserve_bytes,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut backing = vec![0u8; reserve_bytes];
+            let ptr = backing.as_mut_ptr();
+            Self {
+                ptr,
+                len: reserve_bytes,
+                _backing: backing,
+            }
+        }
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for MmapStack {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
 #[repr(C)]
 pub struct IrisEngine {
     pub stack: Vec<Value>,
@@ -88,10 +151,14 @@ pub struct IrisEngine {
     pub thread_idx: usize,
     pub block_idx: usize,
     pub papers: std::collections::HashMap<String, crate::builder::paper::Paper>,
-    pub data_stacks: [Vec<u8>; 4],
+    pub data_stacks: [MmapStack; 4],
     pub data_stack_cursors: [usize; 4],
     pub freed_ptrs: std::collections::HashSet<usize>,
     pub shared_buffers: Vec<std::sync::Arc<Vec<u8>>>,
+    pub struct_string_fields: std::collections::HashMap<(usize, usize), Value>,
+    pub struct_sizes: std::collections::HashMap<String, usize>,
+    pub region_stack: Vec<(u16, usize)>,
+    pub rc_counts: std::collections::HashMap<usize, usize>,
 }
 
 struct CallFrame {
@@ -128,14 +195,18 @@ impl IrisEngine {
             block_idx: 0,
             papers: std::collections::HashMap::new(),
             data_stacks: [
-                vec![0u8; 65536],
-                vec![0u8; 65536],
-                vec![0u8; 65536],
-                vec![0u8; 65536],
+                MmapStack::new(DATA_STACK_RESERVE_BYTES),
+                MmapStack::new(DATA_STACK_RESERVE_BYTES),
+                MmapStack::new(DATA_STACK_RESERVE_BYTES),
+                MmapStack::new(DATA_STACK_RESERVE_BYTES),
             ],
             data_stack_cursors: [0, 0, 0, 0],
             freed_ptrs: std::collections::HashSet::new(),
             shared_buffers: Vec::new(),
+            struct_string_fields: std::collections::HashMap::new(),
+            struct_sizes: std::collections::HashMap::new(),
+            region_stack: Vec::new(),
+            rc_counts: std::collections::HashMap::new(),
         }
     }
 
@@ -156,7 +227,10 @@ impl IrisEngine {
         let aligned = (cursor + align_val - 1) & !(align_val - 1);
         let next = aligned + size;
         if self.data_stacks[idx].len() < next {
-            self.data_stacks[idx].resize(next.max(self.data_stacks[idx].len() * 2), 0);
+            panic!(
+                "Iris data stack {idx} exhausted reserved {} bytes (requested {next})",
+                self.data_stacks[idx].len()
+            );
         }
         self.data_stack_cursors[idx] = next;
         unsafe { self.data_stacks[idx].as_mut_ptr().add(aligned) }

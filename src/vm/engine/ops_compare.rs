@@ -4,11 +4,28 @@ impl IrisEngine {
     pub(super) fn handle_equal_int64(&mut self) -> Result<(), EngineError> {
         let b = self.pop_stack()?;
         let a = self.pop_stack()?;
-        if let (Value::I64(a_val), Value::I64(b_val)) = (a, b) {
-            self.stack.push(Value::Bool(a_val == b_val));
-            Ok(())
-        } else {
-            Err(EngineError::TypeMismatch("Expected two I64 values for equality comparison".to_string()))
+        match (a, b) {
+            (Value::I64(a_val), Value::I64(b_val)) => {
+                self.stack.push(Value::Bool(a_val == b_val));
+                Ok(())
+            }
+            (Value::Str(a_val), Value::Str(b_val)) => {
+                self.stack.push(Value::Bool(a_val == b_val));
+                Ok(())
+            }
+            (Value::SmallStr { len: a_len, data: a_buf }, Value::SmallStr { len: b_len, data: b_buf }) => {
+                self.stack.push(Value::Bool(a_buf[..a_len as usize] == b_buf[..b_len as usize]));
+                Ok(())
+            }
+            (Value::Str(a_val), Value::SmallStr { len: b_len, data: b_buf }) => {
+                self.stack.push(Value::Bool(a_val.as_bytes() == &b_buf[..b_len as usize]));
+                Ok(())
+            }
+            (Value::SmallStr { len: a_len, data: a_buf }, Value::Str(b_val)) => {
+                self.stack.push(Value::Bool(&a_buf[..a_len as usize] == b_val.as_bytes()));
+                Ok(())
+            }
+            _ => Err(EngineError::TypeMismatch("Expected two I64 values for equality comparison".to_string())),
         }
     }
 

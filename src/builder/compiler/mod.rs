@@ -49,16 +49,19 @@ pub struct RuntimeFunctionCompiler<'ctx> {
     get_block_idx_fn: FunctionValue<'ctx>,
     spawn_detached_fn: FunctionValue<'ctx>,
     push_str_fn: FunctionValue<'ctx>,
+    pub struct_sizes: std::collections::HashMap<String, usize>,
+    pub return_struct_sizes: std::collections::HashMap<String, usize>,
 }
 
 struct DualStack<'ctx> {
     ints: Vec<IntValue<'ctx>>,
     floats: Vec<FloatValue<'ctx>>,
+    strs: Vec<IntValue<'ctx>>,
     order: Vec<bool>,
 }
 impl<'ctx> DualStack<'ctx> {
     fn new() -> Self {
-        Self { ints: Vec::new(), floats: Vec::new(), order: Vec::new() }
+        Self { ints: Vec::new(), floats: Vec::new(), strs: Vec::new(), order: Vec::new() }
     }
     fn push_int(&mut self, v: IntValue<'ctx>) {
         self.ints.push(v);
@@ -67,6 +70,9 @@ impl<'ctx> DualStack<'ctx> {
     fn push_float(&mut self, v: FloatValue<'ctx>) {
         self.floats.push(v);
         self.order.push(true);
+    }
+    fn push_str(&mut self, v: IntValue<'ctx>) {
+        self.strs.push(v);
     }
     fn pop_int(&mut self) -> Option<IntValue<'ctx>> {
         if let Some(pos) = self.order.iter().rposition(|&f| !f) {
@@ -80,12 +86,16 @@ impl<'ctx> DualStack<'ctx> {
         }
         self.floats.pop()
     }
+    fn pop_str(&mut self) -> Option<IntValue<'ctx>> {
+        self.strs.pop()
+    }
     fn pop_is_float(&mut self) -> Option<bool> {
         self.order.pop()
     }
     fn clear(&mut self) {
         self.ints.clear();
         self.floats.clear();
+        self.strs.clear();
         self.order.clear();
     }
 }
@@ -164,6 +174,8 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
             get_block_idx_fn,
             spawn_detached_fn,
             push_str_fn,
+            struct_sizes: std::collections::HashMap::new(),
+            return_struct_sizes: std::collections::HashMap::new(),
         }
     }
 

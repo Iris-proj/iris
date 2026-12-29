@@ -63,6 +63,8 @@ pub struct Paper {
     pub mem_meta: Vec<MemMeta>,
     #[serde(default)]
     pub inline_hint: InlineHint,
+            #[serde(default)]
+    pub return_struct_size: Option<usize>,
 }
 
 impl Paper {
@@ -79,7 +81,13 @@ impl Paper {
             stack_size: 1024,
             mem_meta: Vec::new(),
             inline_hint: InlineHint::Default,
+            return_struct_size: None,
         }
+    }
+
+    pub fn with_return_struct_size(mut self, size: usize) -> Self {
+        self.return_struct_size = Some(size);
+        self
     }
 
     pub fn with_mem_meta(mut self, meta: MemMeta) -> Self {
@@ -549,6 +557,7 @@ impl Default for Paper {
             stack_size: 1024,
             mem_meta: Vec::new(),
             inline_hint: InlineHint::Default,
+            return_struct_size: None,
         }
     }
 }

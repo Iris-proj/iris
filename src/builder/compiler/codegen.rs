@@ -635,8 +635,11 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     let len_val = self.i64_type.const_int(name.len() as u64, false);
                     let _ = builder.build_call(self.spawn_detached_fn, &[name_val.as_pointer_value().into(), len_val.into()], "call_spawn");
                 }
-                Part::AllocStackStruct(_name) | Part::AllocStruct(_name) => {
-                    let alloca = builder.build_alloca(self.i64_type, "struct_alloc").unwrap();
+                Part::AllocStackStruct(name) | Part::AllocStruct(name) => {
+                    let byte_size = self.struct_sizes.get(&name).copied().unwrap_or(64).max(8);
+                    let word_count = ((byte_size + 7) / 8) as u32;
+                    let arr_ty = self.i64_type.array_type(word_count);
+                    let alloca = builder.build_alloca(arr_ty, "struct_alloc").unwrap();
                     let ptr_int = builder.build_ptr_to_int(alloca, self.i64_type, "ptr_int").unwrap();
                     val_stack.push_int(ptr_int);
                 }

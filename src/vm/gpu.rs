@@ -573,12 +573,7 @@ impl GpuDevice {
                 }
                 Part::Print => {
                     if let Some(top) = stack.pop() {
-                        match top {
-                            Value::Str(ref s) => println!("{}", s),
-                            Value::I32(v) => println!("{}", v),
-                            Value::I64(v) => println!("{}", v),
-                            _ => println!("{:?}", top),
-                        }
+                        print_vm_value(&top);
                     }
                 }
                 Part::SpawnDetached(name) => {
@@ -817,7 +812,14 @@ impl GpuDevice {
                     stack.push(Value::RawMemory(mem));
                 }
                 Part::OwnAlloc { .. } | Part::OwnReuse => {
-                    let mem = Rc::new(RefCell::new(vec![0u8; 64]));
+                    let bytes = match stack.last().and_then(encode_own_scalar) {
+                        Some(encoded) => {
+                            stack.pop();
+                            encoded
+                        }
+                        None => vec![0u8; 64],
+                    };
+                    let mem = Rc::new(RefCell::new(bytes));
                     stack.push(Value::RawMemory(mem));
                 }
                 Part::OwnDup | Part::WeakRef => {
@@ -837,5 +839,143 @@ impl GpuDevice {
         }
 
         Ok(stack.pop())
+    }
+}
+
+pub(crate) fn encode_own_scalar(val: &Value) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(9);
+    match val {
+        Value::I8(v) => {
+            out.push(1);
+            out.push(*v as u8);
+        }
+        Value::I16(v) => {
+            out.push(2);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::I32(v) => {
+            out.push(3);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::I64(v) => {
+            out.push(4);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::I128(v) => {
+            out.push(5);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::U8(v) => {
+            out.push(6);
+            out.push(*v);
+        }
+        Value::U16(v) => {
+            out.push(7);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::U32(v) => {
+            out.push(8);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::U64(v) => {
+            out.push(9);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::U128(v) => {
+            out.push(10);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::F32(v) => {
+            out.push(11);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::F64(v) => {
+            out.push(12);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Value::Bool(v) => {
+            out.push(13);
+            out.push(*v as u8);
+        }
+        Value::Null => {
+            out.push(14);
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+pub(crate) fn decode_own_scalar(bytes: &[u8]) -> Option<Value> {
+    match (bytes.first().copied()?, &bytes[1..]) {
+        (1, [b]) => Some(Value::I8(*b as i8)),
+        (2, b) if b.len() == 2 => Some(Value::I16(i16::from_le_bytes([b[0], b[1]]))),
+        (3, b) if b.len() == 4 => Some(Value::I32(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+        (4, b) if b.len() == 8 => {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(b);
+            Some(Value::I64(i64::from_le_bytes(a)))
+        }
+        (5, b) if b.len() == 16 => {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(b);
+            Some(Value::I128(i128::from_le_bytes(a)))
+        }
+        (6, [b]) => Some(Value::U8(*b)),
+        (7, b) if b.len() == 2 => Some(Value::U16(u16::from_le_bytes([b[0], b[1]]))),
+        (8, b) if b.len() == 4 => Some(Value::U32(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+        (9, b) if b.len() == 8 => {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(b);
+            Some(Value::U64(u64::from_le_bytes(a)))
+        }
+        (10, b) if b.len() == 16 => {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(b);
+            Some(Value::U128(u128::from_le_bytes(a)))
+        }
+        (11, b) if b.len() == 4 => Some(Value::F32(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+        (12, b) if b.len() == 8 => {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(b);
+            Some(Value::F64(f64::from_le_bytes(a)))
+        }
+        (13, [b]) => Some(Value::Bool(*b != 0)),
+        (14, []) => Some(Value::Null),
+        _ => None,
+    }
+}
+
+pub(crate) fn print_vm_value(val: &Value) {
+    match val {
+        Value::Str(s) => println!("{}", s),
+        Value::SmallStr { len, data } => {
+            if let Ok(s) = std::str::from_utf8(&data[..*len as usize]) {
+                println!("{}", s);
+            } else {
+                println!("{:?}", val);
+            }
+        }
+        Value::Bool(v) => println!("{}", v),
+        Value::I8(v) => println!("{}", v),
+        Value::I16(v) => println!("{}", v),
+        Value::I32(v) => println!("{}", v),
+        Value::I64(v) => println!("{}", v),
+        Value::I128(v) => println!("{}", v),
+        Value::U8(v) => println!("{}", v),
+        Value::U16(v) => println!("{}", v),
+        Value::U32(v) => println!("{}", v),
+        Value::U64(v) => println!("{}", v),
+        Value::U128(v) => println!("{}", v),
+        Value::F32(v) => println!("{}", v),
+        Value::F64(v) => println!("{}", v),
+        Value::Null => println!("none"),
+        Value::RawMemory(mem) => {
+            if let Some(inner) = decode_own_scalar(&mem.borrow()) {
+                print_vm_value(&inner);
+            } else {
+                println!("{:?}", val);
+            }
+        }
+        _ => println!("{:?}", val),
     }
 }

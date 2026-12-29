@@ -5,6 +5,15 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
         &self,
         paper: Paper,
     ) -> Option<Chunk> {
+        let empty = std::collections::HashMap::new();
+        self.ivm_compile_with_structs(paper, &empty)
+    }
+
+    pub fn ivm_compile_with_structs(
+        &self,
+        paper: Paper,
+        struct_sizes: &std::collections::HashMap<String, usize>,
+    ) -> Option<Chunk> {
         let mut chunk = Chunk::new();
         let mut local_slots: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
         local_slots.insert("global_id".to_string(), 0);
@@ -13,6 +22,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
         let mut next_slot: u8 = 3;
         let mut labels: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut jumps_to_patch: Vec<(usize, String, bool)> = Vec::new();
+        let mut abs_patches: Vec<(usize, String)> = Vec::new();
 
         for part in paper.parts {
             match part {
@@ -232,13 +242,15 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     let const_idx = chunk.add_constant(Value::Str(std::rc::Rc::new(name)));
                     chunk.write(const_idx as u16);
                 }
-                Part::AllocStackStruct(_) => {
+                Part::AllocStackStruct(name) => {
+                    let sz = struct_sizes.get(&name).copied().unwrap_or(64).max(16).min(u16::MAX as usize) as u16;
                     chunk.write(OpCode::AllocStackStruct);
-                    chunk.write(64u16);
+                    chunk.write(sz);
                 }
-                Part::AllocStruct(_) => {
+                Part::AllocStruct(name) => {
+                    let sz = struct_sizes.get(&name).copied().unwrap_or(64).max(16).min(u16::MAX as usize) as u16;
                     chunk.write(OpCode::AllocStruct);
-                    chunk.write(64u16);
+                    chunk.write(sz);
                 }
                 Part::GetStructField { offset, size, .. } => {
                     chunk.write(OpCode::GetStructField);
@@ -343,21 +355,59 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     chunk.write(0u16);
                     jumps_to_patch.push((patch_pos, target, false));
                 }
-                Part::JumpIfNull(_) => chunk.write(OpCode::JumpIfNull),
-                Part::JumpIfNonNull(_) => chunk.write(OpCode::JumpIfNonNull),
-                Part::Call(..) | Part::CallStd { .. } => chunk.write(OpCode::CallFunction),
+                Part::JumpIfNull(target) => {
+                    chunk.write(OpCode::JumpIfNull);
+                    let patch_pos = chunk.code.len();
+                    chunk.write(0u16);
+                    jumps_to_patch.push((patch_pos, target, false));
+                }
+                Part::JumpIfNonNull(target) => {
+                    chunk.write(OpCode::JumpIfNonNull);
+                    let patch_pos = chunk.code.len();
+                    chunk.write(0u16);
+                    jumps_to_patch.push((patch_pos, target, false));
+                }
+                Part::Call(name, args) | Part::CallStd { name, args, .. } => {
+                    let const_idx = chunk.add_constant(Value::Str(std::rc::Rc::new(name))) as u16;
+                    chunk.write(OpCode::CallMethod);
+                    chunk.write(const_idx);
+                    chunk.write(args.len() as u8);
+                }
                 Part::TailCall(..) => chunk.write(OpCode::TailCallFunction),
-                Part::TableSwitch { .. } => chunk.write(OpCode::TableSwitch),
-                Part::CreateArray { .. } => chunk.write(OpCode::CreateNewArray8),
-                Part::CreateMap { .. } => chunk.write(OpCode::CreateNewMap8),
+                Part::TableSwitch { default, cases } => {
+                    chunk.write(OpCode::TableSwitch);
+                    chunk.write(cases.len() as u16);
+                    let def_pos = chunk.code.len();
+                    chunk.write(0i32);
+                    abs_patches.push((def_pos, default));
+                    for (val, lbl) in cases {
+                        chunk.write(val);
+                        let cpos = chunk.code.len();
+                        chunk.write(0i32);
+                        abs_patches.push((cpos, lbl));
+                    }
+                }
+                Part::CreateArray { size, .. } => {
+                    if size <= u8::MAX as usize {
+                        chunk.write(OpCode::CreateNewArray8);
+                        chunk.write(size as u8);
+                    } else {
+                        chunk.write(OpCode::CreateNewArray16);
+                        chunk.write(size as u16);
+                    }
+                }
+                Part::CreateMap { .. } => {
+                    chunk.write(OpCode::CreateNewMap8);
+                    chunk.write(0u8);
+                }
                 Part::Try(_) => chunk.write(OpCode::BeginTryBlock),
                 Part::CallWithCache { .. } => chunk.write(OpCode::CallWithInlineCache),
                 Part::GetPropertyWithCache(_) => chunk.write(OpCode::GetPropertyWithInlineCache),
                 Part::SetPropertyWithCache(_) => chunk.write(OpCode::SetPropertyWithInlineCache),
                 Part::MegamorphicCall { .. } => chunk.write(OpCode::MegamorphicMethodCall),
-                Part::MemCopy { .. } => {},
-                Part::MemSet { .. } => {},
-                Part::Bitcast(..) => {},
+                Part::MemCopy { .. } => chunk.write(OpCode::NoOperation),
+                Part::MemSet { .. } => chunk.write(OpCode::NoOperation),
+                Part::Bitcast(..) => chunk.write(OpCode::NoOperation),
                 Part::DataStackAlloc { size, .. } => {
                     chunk.write(OpCode::AllocRaw);
                     chunk.write(size as u16);
@@ -400,35 +450,44 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     chunk.write(size as u16);
                 },
                 Part::DeviceHeapAlloc { .. } => chunk.write(OpCode::DeviceMemoryAlloc),
-                Part::RegionEnter(_) => {
-                    chunk.write(OpCode::NoOperation);
+                Part::RegionEnter(rid) => {
+                    chunk.write(OpCode::LoopStartMarker);
+                    chunk.write(rid as u16);
                 }
-                Part::RegionExit(_) => {
-                    chunk.write(OpCode::NoOperation);
+                Part::RegionExit(rid) => {
+                    chunk.write(OpCode::LoopEndMarker);
+                    chunk.write(rid as u16);
                 }
                 Part::RegionAlloc { size, .. } => {
                     chunk.write(OpCode::AllocStackStruct);
                     chunk.write((size.min(u16::MAX as u64)) as u16);
                 }
-                Part::OwnAlloc { .. } => {
+                Part::OwnAlloc { .. } | Part::OwnReuse => {
                     chunk.write(OpCode::AllocStruct);
-                    chunk.write(64u16);
+                    chunk.write(0u16);
                 }
                 Part::OwnDup => {
                     chunk.write(OpCode::DuplicateTop);
-                }
-                Part::OwnReuse => {
-                    chunk.write(OpCode::AllocStruct);
-                    chunk.write(64u16);
+                    let idx = chunk.add_constant(Value::Str(std::rc::Rc::new("__iris_own_dup".to_string())));
+                    chunk.write(OpCode::CallMethod);
+                    chunk.write(idx as u16);
+                    chunk.write(1u8);
                 }
                 Part::OwnDrop => {
                     chunk.write(OpCode::FreeRaw);
                 }
                 Part::WeakRef => {
                     chunk.write(OpCode::DuplicateTop);
+                    let idx = chunk.add_constant(Value::Str(std::rc::Rc::new("__iris_weak_ref".to_string())));
+                    chunk.write(OpCode::CallMethod);
+                    chunk.write(idx as u16);
+                    chunk.write(1u8);
                 }
                 Part::WeakLoad => {
-                    chunk.write(OpCode::NoOperation);
+                    let idx = chunk.add_constant(Value::Str(std::rc::Rc::new("__iris_weak_load".to_string())));
+                    chunk.write(OpCode::CallMethod);
+                    chunk.write(idx as u16);
+                    chunk.write(1u8);
                 }
                 Part::AtomicLoad { size, .. } => {
                     chunk.write(OpCode::LoadPtr);
@@ -438,8 +497,18 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     chunk.write(OpCode::StorePtr);
                     chunk.write(size as u8);
                 }
-                Part::AtomicFence(_) => {
-                    chunk.write(OpCode::NoOperation);
+                Part::AtomicFence(ordering) => {
+                    let helper = match ordering {
+                        crate::builder::part::MemoryOrdering::Acquire => "__iris_fence_acq",
+                        crate::builder::part::MemoryOrdering::Release => "__iris_fence_rel",
+                        crate::builder::part::MemoryOrdering::AcqRel => "__iris_fence_acqrel",
+                        crate::builder::part::MemoryOrdering::SeqCst => "__iris_fence_seqcst",
+                        crate::builder::part::MemoryOrdering::Relaxed => "__iris_fence_relaxed",
+                    };
+                    let idx = chunk.add_constant(Value::Str(std::rc::Rc::new(helper.to_string())));
+                    chunk.write(OpCode::CallMethod);
+                    chunk.write(idx as u16);
+                    chunk.write(0u8);
                 }
                 Part::IntegerToDecimal(_unsigned, to_size) => match to_size {
                     Size::S32 => chunk.write(OpCode::ConvertInt64ToFloat32),
@@ -467,6 +536,15 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 chunk.code[patch_pos] = bytes[0];
                 chunk.code[patch_pos + 1] = bytes[1];
             }
+        }
+
+        for (patch_pos, target_name) in abs_patches {
+            let target_pos = labels.get(&target_name).copied().unwrap_or(chunk.code.len()) as u32;
+            let bytes = target_pos.to_be_bytes();
+            chunk.code[patch_pos] = bytes[0];
+            chunk.code[patch_pos + 1] = bytes[1];
+            chunk.code[patch_pos + 2] = bytes[2];
+            chunk.code[patch_pos + 3] = bytes[3];
         }
 
         Some(chunk)

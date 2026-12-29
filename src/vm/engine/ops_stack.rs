@@ -82,19 +82,7 @@ impl IrisEngine {
 
     pub(super) fn handle_print_top_of_stack(&mut self) -> Result<(), EngineError> {
         let val = self.pop_stack()?;
-        match val {
-            Value::Str(ref s) => println!("{}", s),
-            Value::I32(v) => println!("{}", v),
-            Value::I64(v) => println!("{}", v),
-            Value::F32(v) => println!("{}", v),
-            Value::F64(v) => println!("{}", v),
-            Value::Bool(b) => println!("{}", b),
-            Value::SmallStr { len, data } => {
-                let s = std::str::from_utf8(&data[..len as usize]).unwrap_or("");
-                println!("{}", s);
-            }
-            _ => println!("{:?}", val),
-        }
+        crate::vm::gpu::print_vm_value(&val);
         Ok(())
     }
 
