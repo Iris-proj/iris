@@ -1,6 +1,58 @@
 use super::*;
 
 impl<'ctx> RuntimeFunctionCompiler<'ctx> {
+    pub fn predeclare_paper_pure(&self, paper: &Paper) -> FunctionValue<'ctx> {
+        let mut leading_params = 0usize;
+        if paper.name != "main" {
+            while leading_params < paper.parts.len() {
+                if matches!(paper.parts[leading_params], Part::StoreLocal(_)) {
+                    leading_params += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let ret_struct_sz = paper
+            .return_struct_size
+            .or_else(|| self.return_struct_sizes.get(&paper.name).copied());
+        let is_sret = ret_struct_sz.map_or(false, |sz| sz > 16);
+        let is_small_pair = ret_struct_sz.map_or(false, |sz| sz > 8 && sz <= 16);
+        let ptr_type = self.context.ptr_type(AddressSpace::from(0));
+        let mut param_types: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = Vec::new();
+        if is_sret {
+            param_types.push(ptr_type.into());
+        }
+        for _ in 0..leading_params {
+            param_types.push(self.i64_type.into());
+        }
+        let pure_fn_type = if is_sret {
+            self.null_type.fn_type(&param_types, false)
+        } else if is_small_pair {
+            let pair_ty = self.context.struct_type(&[self.i64_type.into(), self.i64_type.into()], false);
+            pair_ty.fn_type(&param_types, false)
+        } else {
+            self.i64_type.fn_type(&param_types, false)
+        };
+        let function = self
+            .module
+            .get_function(paper.name.as_str())
+            .unwrap_or_else(|| self.module.add_function(paper.name.as_str(), pure_fn_type, None));
+        if is_sret {
+            let sret_id = inkwell::attributes::Attribute::get_named_enum_kind_id("sret");
+            if sret_id != 0 {
+                let sz = ret_struct_sz.unwrap();
+                let words = ((sz + 7) / 8) as u32;
+                let sret_arr_ty = self.i64_type.array_type(words);
+                function.add_attribute(
+                    inkwell::attributes::AttributeLoc::Param(0),
+                    self.context.create_type_attribute(sret_id, sret_arr_ty.into()),
+                );
+            }
+        }
+        function.set_call_conventions(inkwell::llvm_sys::LLVMCallConv::LLVMFastCallConv as u32);
+        function
+    }
+
     pub fn compile_paper_function_pure(
         &self,
         paper: &Paper,
@@ -8,8 +60,40 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
         let mut val_stack = DualStack::new();
         let mut vector_values: Vec<inkwell::values::VectorValue<'ctx>> = vec![];
         let mut locals_map: std::collections::HashMap<String, inkwell::values::PointerValue<'ctx>> = std::collections::HashMap::new();
+        let mut region_stack: Vec<u32> = Vec::new();
 
-        let pure_fn_type = self.i64_type.fn_type(&[], false);
+        let mut leading_params = 0usize;
+        if paper.name != "main" {
+            while leading_params < paper.parts.len() {
+                if matches!(paper.parts[leading_params], Part::StoreLocal(_)) {
+                    leading_params += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let ret_struct_sz = paper
+            .return_struct_size
+            .or_else(|| self.return_struct_sizes.get(&paper.name).copied());
+        let is_sret = ret_struct_sz.map_or(false, |sz| sz > 16);
+        let is_small_single = ret_struct_sz.map_or(false, |sz| sz <= 8);
+        let is_small_pair = ret_struct_sz.map_or(false, |sz| sz > 8 && sz <= 16);
+        let ptr_type_sig = self.context.ptr_type(AddressSpace::from(0));
+        let mut param_types: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = Vec::new();
+        if is_sret {
+            param_types.push(ptr_type_sig.into());
+        }
+        for _ in 0..leading_params {
+            param_types.push(self.i64_type.into());
+        }
+        let pair_ty = self.context.struct_type(&[self.i64_type.into(), self.i64_type.into()], false);
+        let pure_fn_type = if is_sret {
+            self.null_type.fn_type(&param_types, false)
+        } else if is_small_pair {
+            pair_ty.fn_type(&param_types, false)
+        } else {
+            self.i64_type.fn_type(&param_types, false)
+        };
         let function = if let Some(existing) = self.module.get_function(paper.name.as_str()) {
             if existing.count_basic_blocks() > 0 {
                 return Some(existing);
@@ -163,12 +247,33 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
         }
 
         let builder = self.context.create_builder();
+        let entry_alloca = |ty: inkwell::types::BasicTypeEnum<'ctx>, name: &str| -> inkwell::values::PointerValue<'ctx> {
+            let eb = self.context.create_builder();
+            if let Some(first) = basic_block.get_first_instruction() {
+                eb.position_before(&first);
+            } else {
+                eb.position_at_end(basic_block);
+            }
+            eb.build_alloca(ty, name).unwrap()
+        };
         builder.position_at_end(basic_block);
         let mut local_is_float: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         let mut local_is_bool: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut local_is_str: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         let mut try_targets: Vec<String> = Vec::new();
 
         let ptr_type = self.context.ptr_type(AddressSpace::from(0));
+        let sret_ptr = if is_sret {
+            function.get_nth_param(0).map(|p| p.into_pointer_value())
+        } else {
+            None
+        };
+        let param_offset = if is_sret { 1usize } else { 0usize };
+        for i in 0..leading_params {
+            if let Some(p) = function.get_nth_param((i + param_offset) as u32) {
+                val_stack.push_int(p.into_int_value());
+            }
+        }
         let puts_fn = self.module.get_function("puts")
             .unwrap_or_else(|| self.module.add_function("puts", self.i32_type.fn_type(&[ptr_type.into()], false), None));
         let printf_fn = self.module.get_function("printf")
@@ -177,7 +282,10 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
         for part in paper.parts.clone() {
             match part {
                 Part::Print => {
-                    if let Some(fval) = val_stack.pop_float() {
+                    if let Some(sval) = val_stack.pop_str() {
+                        let ptr = builder.build_int_to_ptr(sval, ptr_type, "str_ptr").unwrap();
+                        let _ = builder.build_call(puts_fn, &[ptr.into()], "puts_call");
+                    } else if let Some(fval) = val_stack.pop_float() {
                         let print_dec_fn = self.get_or_declare_std_function("__iris_std_io_println_dec").unwrap();
                         let fval_f64 = if fval.get_type() == self.f64_type {
                             fval
@@ -204,7 +312,8 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 },
                 Part::String(s) => {
                     let str_val = builder.build_global_string_ptr(&s, "str_lit").unwrap();
-                    let _ = builder.build_call(puts_fn, &[str_val.as_pointer_value().into()], "puts_call");
+                    let ptr_int = builder.build_ptr_to_int(str_val.as_pointer_value(), self.i64_type, "str_int").unwrap();
+                    val_stack.push_str(ptr_int);
                 },
                 Part::Integer(size, value, unsigned) => {
                     match size {
@@ -335,15 +444,46 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     );
                 },
                 Part::ReturnInteger => {
-                    if let Some(val) = val_stack.pop_int() {
-                        let ret_val = if val.get_type() == self.i64_type {
-                            val
-                        } else {
-                            builder.build_int_s_extend(val, self.i64_type, "ret_ext").unwrap()
-                        };
-                        builder.build_return(Some(&ret_val)).ok();
-                    } else {
-                        builder.build_return(Some(&self.i64_type.const_int(0, false))).ok();
+                    if let Some(current_bb) = builder.get_insert_block() {
+                        if current_bb.get_terminator().is_none() {
+                            if let Some(val) = val_stack.pop_int() {
+                                if let (Some(dst), Some(sz)) = (sret_ptr, ret_struct_sz) {
+                                    let src = builder.build_int_to_ptr(val, ptr_type, "sret_src").unwrap();
+                                    let sz_val = self.i64_type.const_int(sz as u64, false);
+                                    let _ = builder.build_memcpy(dst, 8, src, 8, sz_val);
+                                    builder.build_return(None).ok();
+                                } else if is_small_single {
+                                    let src = builder.build_int_to_ptr(val, ptr_type, "ret_s1_src").unwrap();
+                                    let w0 = builder.build_load(self.i64_type, src, "ret_s1_w0").unwrap().into_int_value();
+                                    builder.build_return(Some(&w0)).ok();
+                                } else if is_sret {
+                                builder.build_return(None).ok();
+                            } else if is_small_pair {
+                                    let src = builder.build_int_to_ptr(val, ptr_type, "ret_s2_src").unwrap();
+                                    let w0 = builder.build_load(self.i64_type, src, "ret_s2_w0").unwrap().into_int_value();
+                                    let p1 = unsafe { builder.build_gep(self.i64_type, src, &[self.i64_type.const_int(1, false)], "ret_s2_p1").unwrap() };
+                                    let w1 = builder.build_load(self.i64_type, p1, "ret_s2_w1").unwrap().into_int_value();
+                                    let agg = builder.build_insert_value(pair_ty.get_undef(), w0, 0, "ret_s2_0").unwrap();
+                                    let agg = builder.build_insert_value(agg, w1, 1, "ret_s2_1").unwrap();
+                                    builder.build_return(Some(&agg)).ok();
+                                } else {
+                                    let ret_val = if val.get_type() == self.i64_type {
+                                        val
+                                    } else {
+                                        builder.build_int_s_extend(val, self.i64_type, "ret_ext").unwrap()
+                                    };
+                                    builder.build_return(Some(&ret_val)).ok();
+                                }
+                            } else if is_sret {
+                                builder.build_return(None).ok();
+                            } else if is_small_pair {
+                                builder.build_return(Some(&pair_ty.const_zero())).ok();
+                            } else {
+                                builder.build_return(Some(&self.i64_type.const_int(0, false))).ok();
+                            }
+                            let dead_bb = self.context.append_basic_block(function, "after_ret");
+                            builder.position_at_end(dead_bb);
+                        }
                     }
                 },
                 Part::Decimal(size, value) => {
@@ -413,7 +553,18 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     }
                 },
                 Part::DecimalToInteger(unsigned, mode) => {
-                    let value = val_stack.pop_float().unwrap();
+                    let value = if let Some(f) = val_stack.pop_float() {
+                        f
+                    } else if let Some(i) = val_stack.pop_int() {
+                        let i64_v = if i.get_type() == self.i64_type {
+                            i
+                        } else {
+                            builder.build_int_s_extend(i, self.i64_type, "f2i_sext").unwrap()
+                        };
+                        builder.build_bit_cast(i64_v, self.f64_type, "f2i_bc").unwrap().into_float_value()
+                    } else {
+                        self.f64_type.const_float(0.0)
+                    };
                     let int_type = match mode {
                         Size::S8 => self.i8_type,
                         Size::S16 => self.i16_type,
@@ -483,7 +634,11 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 },
                 Part::Jump(name) => {
                     if let Some(target_bb) = label_blocks.get(&name) {
-                        builder.build_unconditional_branch(*target_bb).ok();
+                        if let Some(current_bb) = builder.get_insert_block() {
+                            if current_bb.get_terminator().is_none() {
+                                builder.build_unconditional_branch(*target_bb).ok();
+                            }
+                        }
                         val_stack.clear();
                         let dead_bb = self.context.append_basic_block(function, "after_jump");
                         builder.position_at_end(dead_bb);
@@ -506,6 +661,23 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     if let Some(target_bb) = label_blocks.get(&name) {
                         let fallthrough_bb = self.context.append_basic_block(function, "fallthrough");
                         builder.build_conditional_branch(cond, *target_bb, fallthrough_bb).ok();
+                        builder.position_at_end(fallthrough_bb);
+                    }
+                },
+                Part::JumpIfNonNull(name) => {
+                    let is_nonnull = if let Some(val) = val_stack.pop_int() {
+                        if val.get_type() == self.bool_type {
+                            val
+                        } else {
+                            let zero = val.get_type().const_int(0, false);
+                            builder.build_int_compare(IntPredicate::NE, val, zero, "nonnull").unwrap()
+                        }
+                    } else {
+                        self.bool_type.const_int(0, false)
+                    };
+                    if let Some(target_bb) = label_blocks.get(&name) {
+                        let fallthrough_bb = self.context.append_basic_block(function, "fallthrough");
+                        builder.build_conditional_branch(is_nonnull, *target_bb, fallthrough_bb).ok();
                         builder.position_at_end(fallthrough_bb);
                     }
                 },
@@ -564,7 +736,25 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                         }
                     }
                 },
-                Part::Halt => break,
+                Part::Halt => {
+                    if let Some(current_bb) = builder.get_insert_block() {
+                        if current_bb.get_terminator().is_none() {
+                            let code = val_stack
+                                .pop_int()
+                                .map(|v| {
+                                    if v.get_type() == self.i64_type {
+                                        v
+                                    } else {
+                                        builder.build_int_s_extend(v, self.i64_type, "halt_ext").unwrap_or(v)
+                                    }
+                                })
+                                .unwrap_or_else(|| self.i64_type.const_int(0, false));
+                            builder.build_return(Some(&code)).ok();
+                            let dead_bb = self.context.append_basic_block(function, "after_halt");
+                            builder.position_at_end(dead_bb);
+                        }
+                    }
+                },
                 Part::BitwiseNot(_) => {
                     if let Some(val) = val_stack.pop_int() {
                         val_stack.push_int(builder.build_not(val, "not_tmp").unwrap());
@@ -573,16 +763,26 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 Part::ReturnVoid => {
                     if let Some(current_bb) = builder.get_insert_block() {
                         if current_bb.get_terminator().is_none() {
-                            builder.build_return(Some(&self.i64_type.const_int(0, false))).ok();
+                            if is_sret {
+                                builder.build_return(None).ok();
+                            } else if is_small_pair {
+                                builder.build_return(Some(&pair_ty.const_zero())).ok();
+                            } else {
+                                builder.build_return(Some(&self.i64_type.const_int(0, false))).ok();
+                            }
+                            let dead_bb = self.context.append_basic_block(function, "after_ret");
+                            builder.position_at_end(dead_bb);
                         }
                     }
                 },
                 Part::PushLocal(name) => {
                     let alloca = locals_map.entry(name.clone()).or_insert_with(|| {
-                        builder.build_alloca(self.i64_type, &name).unwrap()
+                        entry_alloca(self.i64_type.into(), &name)
                     });
                     let loaded = builder.build_load(self.i64_type, *alloca, "loc_load").unwrap().into_int_value();
-                    if !name.starts_with("__") && local_is_float.get(&name) == Some(&true) {
+                    if !name.starts_with("__") && local_is_str.get(&name) == Some(&true) {
+                        val_stack.push_str(loaded);
+                    } else if local_is_float.get(&name) == Some(&true) {
                         let fval = builder.build_bit_cast(loaded, self.f64_type, "loc_load_f").unwrap().into_float_value();
                         val_stack.push_float(fval);
                     } else if !name.starts_with("__") && local_is_bool.get(&name) == Some(&true) {
@@ -594,11 +794,16 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 },
                 Part::StoreLocal(name) => {
                     let alloca = locals_map.entry(name.clone()).or_insert_with(|| {
-                        builder.build_alloca(self.i64_type, "loc").unwrap()
+                        entry_alloca(self.i64_type.into(), "loc")
                     });
-                    if let Some(fval) = val_stack.pop_float() {
-                        let is_flt = !name.starts_with("__");
-                        local_is_float.insert(name.clone(), is_flt);
+                    if let Some(sval) = val_stack.pop_str() {
+                        local_is_str.insert(name.clone(), !name.starts_with("__"));
+                        local_is_float.insert(name.clone(), false);
+                        local_is_bool.insert(name.clone(), false);
+                        builder.build_store(*alloca, sval).unwrap();
+                    } else if let Some(fval) = val_stack.pop_float() {
+                        local_is_str.insert(name.clone(), false);
+                        local_is_float.insert(name.clone(), true);
                         local_is_bool.insert(name.clone(), false);
                         let val_f64 = if fval.get_type() == self.f64_type {
                             fval
@@ -608,6 +813,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                         let bitcast = builder.build_bit_cast(val_f64, self.i64_type, "f_to_i").unwrap().into_int_value();
                         builder.build_store(*alloca, bitcast).unwrap();
                     } else if let Some(ival) = val_stack.pop_int() {
+                        local_is_str.insert(name.clone(), false);
                         local_is_float.insert(name.clone(), false);
                         let (val_i64, is_bool) = if ival.get_type() == self.bool_type {
                             (builder.build_int_z_extend(ival, self.i64_type, "loc_ext_b").unwrap(), !name.starts_with("__"))
@@ -620,10 +826,114 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                         builder.build_store(*alloca, val_i64).unwrap();
                     }
                 },
-                Part::AllocStackStruct(_name) | Part::AllocStruct(_name) => {
-                    let alloca = builder.build_alloca(self.i64_type, "struct_alloc").unwrap();
+                Part::AllocStackStruct(name) | Part::AllocStruct(name) => {
+                    let byte_size = self.struct_sizes.get(&name).copied().unwrap_or(64).max(8);
+                    let word_count = ((byte_size + 7) / 8) as u32;
+                    let arr_ty = self.i64_type.array_type(word_count);
+                    let alloca = entry_alloca(arr_ty.into(), "struct_alloc");
                     let ptr_int = builder.build_ptr_to_int(alloca, self.i64_type, "ptr_int").unwrap();
                     val_stack.push_int(ptr_int);
+                },
+                Part::CreateArray { size, .. } => {
+                    let cap = std::cmp::max(size, 4) * 2;
+                    let (hdr_ptr, data_ptr) = if let Some(&region) = region_stack.last() {
+                        let hdr_i = self.emit_region_alloc_inline(&builder, function, region, 24, 8);
+                        let data_i = self.emit_region_alloc_inline(&builder, function, region, (cap * 8) as u64, 8);
+                        (
+                            builder.build_int_to_ptr(hdr_i, ptr_type, "arr_hdr").unwrap(),
+                            builder.build_int_to_ptr(data_i, ptr_type, "arr_data").unwrap(),
+                        )
+                    } else {
+                        let malloc_fn = self.module.get_function("malloc").unwrap_or_else(|| {
+                            self.module.add_function("malloc", ptr_type.fn_type(&[self.i64_type.into()], false), None)
+                        });
+                        let hdr_call = builder.build_call(malloc_fn, &[self.i64_type.const_int(24, false).into()], "arr_hdr").unwrap();
+                        let hdr_p = hdr_call.try_as_basic_value().basic().unwrap().into_pointer_value();
+                        let data_call = builder.build_call(malloc_fn, &[self.i64_type.const_int((cap * 8) as u64, false).into()], "arr_data").unwrap();
+                        let data_p = data_call.try_as_basic_value().basic().unwrap().into_pointer_value();
+                        (hdr_p, data_p)
+                    };
+                    let len_ptr = hdr_ptr;
+                    let cap_ptr = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(1, false)], "cap_p").unwrap() };
+                    let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
+                    builder.build_store(len_ptr, self.i64_type.const_int(size as u64, false)).ok();
+                    builder.build_store(cap_ptr, self.i64_type.const_int(cap as u64, false)).ok();
+                    builder.build_store(data_slot, data_ptr).ok();
+                    let mut init_vals = Vec::with_capacity(size);
+                    for _ in 0..size {
+                        init_vals.push(val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false)));
+                    }
+                    init_vals.reverse();
+                    for (idx, v) in init_vals.into_iter().enumerate() {
+                        let slot = unsafe { builder.build_gep(self.i64_type, data_ptr, &[self.i64_type.const_int(idx as u64, false)], "elem_p").unwrap() };
+                        let v64 = if v.get_type() == self.i64_type {
+                            v
+                        } else {
+                            builder.build_int_s_extend(v, self.i64_type, "arr_init_ext").unwrap_or(v)
+                        };
+                        builder.build_store(slot, v64).ok();
+                    }
+                    let hdr_int = builder.build_ptr_to_int(hdr_ptr, self.i64_type, "arr_int").unwrap();
+                    val_stack.push_int(hdr_int);
+                },
+                Part::GetArrayLength => {
+                    let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
+                    let len_val = builder.build_load(self.i64_type, hdr_ptr, "arr_len").unwrap().into_int_value();
+                    val_stack.push_int(len_val);
+                },
+                Part::ResizeArray => {
+                    let realloc_fn = self.module.get_function("realloc").unwrap_or_else(|| {
+                        self.module.add_function("realloc", ptr_type.fn_type(&[ptr_type.into(), self.i64_type.into()], false), None)
+                    });
+                    let new_len = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
+                    let cap_ptr = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(1, false)], "cap_p").unwrap() };
+                    let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
+                    let cur_cap = builder.build_load(self.i64_type, cap_ptr, "cur_cap").unwrap().into_int_value();
+                    let cur_data = builder.build_load(ptr_type, data_slot, "cur_data").unwrap().into_pointer_value();
+                    let need_grow = builder.build_int_compare(IntPredicate::SGT, new_len, cur_cap, "need_grow").unwrap();
+                    let grow_bb = self.context.append_basic_block(function, "arr_grow");
+                    let done_bb = self.context.append_basic_block(function, "arr_resize_done");
+                    builder.build_conditional_branch(need_grow, grow_bb, done_bb).ok();
+                    builder.position_at_end(grow_bb);
+                    let doubled = builder.build_int_mul(cur_cap, self.i64_type.const_int(2, false), "dbl_cap").unwrap();
+                    let gt_d = builder.build_int_compare(IntPredicate::SGT, new_len, doubled, "gt_d").unwrap();
+                    let new_cap = builder.build_select(gt_d, new_len, doubled, "new_cap").unwrap().into_int_value();
+                    let byte_sz = builder.build_int_mul(new_cap, self.i64_type.const_int(8, false), "byte_sz").unwrap();
+                    let rc = builder.build_call(realloc_fn, &[cur_data.into(), byte_sz.into()], "arr_realloc").unwrap();
+                    let new_data = rc.try_as_basic_value().basic().unwrap().into_pointer_value();
+                    builder.build_store(cap_ptr, new_cap).ok();
+                    builder.build_store(data_slot, new_data).ok();
+                    builder.build_unconditional_branch(done_bb).ok();
+                    builder.position_at_end(done_bb);
+                    builder.build_store(hdr_ptr, new_len).ok();
+                },
+                Part::GetArrayElement => {
+                    let idx = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
+                    let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
+                    let data_ptr = builder.build_load(ptr_type, data_slot, "arr_data").unwrap().into_pointer_value();
+                    let elem_ptr = unsafe { builder.build_gep(self.i64_type, data_ptr, &[idx], "elem_p").unwrap() };
+                    let val = builder.build_load(self.i64_type, elem_ptr, "elem_v").unwrap().into_int_value();
+                    val_stack.push_int(val);
+                },
+                Part::SetArrayElement => {
+                    let val = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let idx = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                    let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
+                    let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
+                    let data_ptr = builder.build_load(ptr_type, data_slot, "arr_data").unwrap().into_pointer_value();
+                    let elem_ptr = unsafe { builder.build_gep(self.i64_type, data_ptr, &[idx], "elem_p").unwrap() };
+                    let v64 = if val.get_type() == self.i64_type {
+                        val
+                    } else {
+                        builder.build_int_s_extend(val, self.i64_type, "arr_set_ext").unwrap_or(val)
+                    };
+                    builder.build_store(elem_ptr, v64).ok();
                 },
                 Part::GetStructField { offset, size, .. } => {
                     let base = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
@@ -1045,11 +1355,15 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     val_stack.push_int(ptr_int);
                 },
                 Part::RegionEnter(region) => {
+                    region_stack.push(region);
                     let f = self.get_or_declare_std_function("__iris_std_region_enter").unwrap();
                     let rid = self.i16_type.const_int(region as u64, false);
                     let _ = builder.build_call(f, &[rid.into()], "region_enter");
                 },
                 Part::RegionExit(region) => {
+                    if let Some(pos) = region_stack.iter().rposition(|&r| r == region) {
+                        region_stack.remove(pos);
+                    }
                     let f = self.get_or_declare_std_function("__iris_std_region_exit").unwrap();
                     let rid = self.i16_type.const_int(region as u64, false);
                     let _ = builder.build_call(f, &[rid.into()], "region_exit");
@@ -1181,15 +1495,40 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     let _ = builder.build_fence(Self::map_atomic_ordering(ordering), false, "afence");
                 },
                 Part::Call(name, args) | Part::CallStd { name, args } => {
+                    if let Some(handled) = self.emit_rono_str_intrinsic(&name, &builder, function, &mut val_stack, ptr_type) {
+                        if handled {
+                            continue;
+                        }
+                    }
                     let func_opt = self.get_or_declare_std_function(&name)
                         .or_else(|| self.module.get_function(&name));
                     if let Some(fn_val) = func_opt {
                         let fn_type = fn_val.get_type();
                         let param_types = fn_type.get_param_types();
+                        let callee_ret_sz = self.return_struct_sizes.get(&name).copied();
+                        let callee_is_sret = callee_ret_sz.map_or(false, |sz| sz > 16);
+                        let callee_is_small_single = callee_ret_sz.map_or(false, |sz| sz <= 8);
+                        let callee_is_small_pair = callee_ret_sz.map_or(false, |sz| sz > 8 && sz <= 16);
+                        let sret_alloca = if callee_is_sret {
+                            let sz = callee_ret_sz.unwrap();
+                            let words = ((sz + 7) / 8) as u32;
+                            Some(entry_alloca(self.i64_type.array_type(words).into(), "sret_buf"))
+                        } else {
+                            None
+                        };
                         let mut call_args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = Vec::new();
-                        if args.is_empty() {
+                        let pop_from_stack = args.is_empty() || args.iter().all(|a| matches!(a, Part::Nop));
+                        if pop_from_stack {
+                            let skip_first = if callee_is_sret { 1usize } else { 0usize };
                             let mut popped = Vec::new();
-                            for ty in param_types.iter().rev() {
+                            for ty in param_types.iter().skip(skip_first).rev() {
+                                if ty.is_pointer_type() {
+                                    if let Some(sv) = val_stack.pop_str() {
+                                        let p = builder.build_int_to_ptr(sv, ptr_type, "s2p").unwrap();
+                                        popped.push(p.into());
+                                        continue;
+                                    }
+                                }
                                 let is_flt = val_stack.pop_is_float();
                                 if ty.is_float_type() {
                                     let f_opt = match is_flt {
@@ -1293,19 +1632,43 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                             }
                         }
 
+                        if let Some(sa) = sret_alloca {
+                            call_args.insert(0, sa.into());
+                        }
                         let call_res = builder.build_call(fn_val, &call_args, "call_out").unwrap();
-                        match call_res.try_as_basic_value() {
-                            inkwell::values::ValueKind::Basic(val) => {
-                                if val.is_float_value() {
-                                    val_stack.push_float(val.into_float_value());
-                                } else if val.is_int_value() {
-                                    val_stack.push_int(val.into_int_value());
-                                } else if val.is_pointer_value() {
-                                    let p_int = builder.build_ptr_to_int(val.into_pointer_value(), self.i64_type, "p2i").unwrap();
-                                    val_stack.push_int(p_int);
+                        call_res.set_call_convention(fn_val.get_call_conventions());
+                        if let Some(sa) = sret_alloca {
+                            let p_int = builder.build_ptr_to_int(sa, self.i64_type, "sret_p2i").unwrap();
+                            val_stack.push_int(p_int);
+                        } else {
+                            match call_res.try_as_basic_value() {
+                                inkwell::values::ValueKind::Basic(val) => {
+                                    if callee_is_small_single && val.is_int_value() {
+                                        let slot = entry_alloca(self.i64_type.array_type(1).into(), "ret_s1_buf");
+                                        builder.build_store(slot, val.into_int_value()).ok();
+                                        let p_int = builder.build_ptr_to_int(slot, self.i64_type, "ret_s1_p2i").unwrap();
+                                        val_stack.push_int(p_int);
+                                    } else if callee_is_small_pair && val.is_struct_value() {
+                                        let sv = val.into_struct_value();
+                                        let w0 = builder.build_extract_value(sv, 0, "ret_s2_e0").unwrap().into_int_value();
+                                        let w1 = builder.build_extract_value(sv, 1, "ret_s2_e1").unwrap().into_int_value();
+                                        let slot = entry_alloca(self.i64_type.array_type(2).into(), "ret_s2_buf");
+                                        builder.build_store(slot, w0).ok();
+                                        let p1 = unsafe { builder.build_gep(self.i64_type, slot, &[self.i64_type.const_int(1, false)], "ret_s2_sp1").unwrap() };
+                                        builder.build_store(p1, w1).ok();
+                                        let p_int = builder.build_ptr_to_int(slot, self.i64_type, "ret_s2_p2i").unwrap();
+                                        val_stack.push_int(p_int);
+                                    } else if val.is_float_value() {
+                                        val_stack.push_float(val.into_float_value());
+                                    } else if val.is_int_value() {
+                                        val_stack.push_int(val.into_int_value());
+                                    } else if val.is_pointer_value() {
+                                        let p_int = builder.build_ptr_to_int(val.into_pointer_value(), self.i64_type, "p2i").unwrap();
+                                        val_stack.push_int(p_int);
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 },
@@ -1315,12 +1678,220 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
 
         if let Some(current_bb) = builder.get_insert_block() {
             if current_bb.get_terminator().is_none() {
-                builder.build_return(Some(&self.i64_type.const_int(0, false))).ok();
+                if is_sret {
+                    builder.build_return(None).ok();
+                } else if is_small_pair {
+                    builder.build_return(Some(&pair_ty.const_zero())).ok();
+                } else {
+                    builder.build_return(Some(&self.i64_type.const_int(0, false))).ok();
+                }
+            }
+        }
+        for bb in function.get_basic_blocks() {
+            if bb.get_terminator().is_none() {
+                builder.position_at_end(bb);
+                if is_sret {
+                    builder.build_return(None).ok();
+                } else if is_small_pair {
+                    builder.build_return(Some(&pair_ty.const_zero())).ok();
+                } else {
+                    builder.build_return(Some(&self.i64_type.const_int(0, false))).ok();
+                }
             }
         }
 
         self.optimize_pure_function(function);
 
         Some(function)
+    }
+
+    fn emit_rono_str_intrinsic(
+        &self,
+        name: &str,
+        builder: &inkwell::builder::Builder<'ctx>,
+        function: FunctionValue<'ctx>,
+        val_stack: &mut DualStack<'ctx>,
+        ptr_type: inkwell::types::PointerType<'ctx>,
+    ) -> Option<bool> {
+        let malloc_fn = || {
+            self.module.get_function("malloc").unwrap_or_else(|| {
+                self.module.add_function("malloc", ptr_type.fn_type(&[self.i64_type.into()], false), None)
+            })
+        };
+        let realloc_fn = || {
+            self.module.get_function("realloc").unwrap_or_else(|| {
+                self.module.add_function("realloc", ptr_type.fn_type(&[ptr_type.into(), self.i64_type.into()], false), None)
+            })
+        };
+        let strlen_fn = || {
+            self.module.get_function("strlen").unwrap_or_else(|| {
+                self.module.add_function("strlen", self.i64_type.fn_type(&[ptr_type.into()], false), None)
+            })
+        };
+        let memcpy_fn = || {
+            self.module.get_function("memcpy").unwrap_or_else(|| {
+                self.module.add_function(
+                    "memcpy",
+                    ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), self.i64_type.into()], false),
+                    None,
+                )
+            })
+        };
+
+        match name {
+            "__rono_str_new" => {
+                let src_int = val_stack.pop_str().or_else(|| val_stack.pop_int()).unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let src_ptr = builder.build_int_to_ptr(src_int, ptr_type, "s_src").unwrap();
+                let slen = builder.build_call(strlen_fn(), &[src_ptr.into()], "s_len").unwrap().try_as_basic_value().basic().unwrap().into_int_value();
+                let min_cap = self.i64_type.const_int(16, false);
+                let gt = builder.build_int_compare(IntPredicate::SGT, slen, min_cap, "s_gt").unwrap();
+                let cap = builder.build_select(gt, slen, min_cap, "s_cap").unwrap().into_int_value();
+                let hdr_ptr = builder.build_call(malloc_fn(), &[self.i64_type.const_int(24, false).into()], "s_hdr").unwrap().try_as_basic_value().basic().unwrap().into_pointer_value();
+                let alloc_sz = builder.build_int_add(cap, self.i64_type.const_int(1, false), "s_asz").unwrap();
+                let data_ptr = builder.build_call(malloc_fn(), &[alloc_sz.into()], "s_data").unwrap().try_as_basic_value().basic().unwrap().into_pointer_value();
+                let copy_sz = builder.build_int_add(slen, self.i64_type.const_int(1, false), "s_csz").unwrap();
+                builder.build_call(memcpy_fn(), &[data_ptr.into(), src_ptr.into(), copy_sz.into()], "s_cpy").ok();
+                let cap_ptr = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(1, false)], "s_cap_p").unwrap() };
+                let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
+                builder.build_store(hdr_ptr, slen).ok();
+                builder.build_store(cap_ptr, cap).ok();
+                builder.build_store(data_slot, data_ptr).ok();
+                let hdr_int = builder.build_ptr_to_int(hdr_ptr, self.i64_type, "s_hdr_i").unwrap();
+                val_stack.push_int(hdr_int);
+                Some(true)
+            }
+            "__rono_str_len" => {
+                let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
+                let len = builder.build_load(self.i64_type, hdr_ptr, "s_len").unwrap().into_int_value();
+                val_stack.push_int(len);
+                Some(true)
+            }
+            "__rono_str_get" => {
+                let idx = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
+                let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
+                let data_ptr = builder.build_load(ptr_type, data_slot, "s_data").unwrap().into_pointer_value();
+                let byte_ptr = unsafe { builder.build_gep(self.i8_type, data_ptr, &[idx], "s_bp").unwrap() };
+                let ch = builder.build_load(self.i8_type, byte_ptr, "s_ch").unwrap().into_int_value();
+                let ch64 = builder.build_int_z_extend(ch, self.i64_type, "s_ch64").unwrap();
+                val_stack.push_int(ch64);
+                Some(true)
+            }
+            "__rono_str_push_char" => {
+                let ch = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
+                let cap_ptr = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(1, false)], "s_cap_p").unwrap() };
+                let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
+                let cur_len = builder.build_load(self.i64_type, hdr_ptr, "s_len").unwrap().into_int_value();
+                let cur_cap = builder.build_load(self.i64_type, cap_ptr, "s_cap").unwrap().into_int_value();
+                let new_len = builder.build_int_add(cur_len, self.i64_type.const_int(1, false), "s_nlen").unwrap();
+                let need_grow = builder.build_int_compare(IntPredicate::SGT, new_len, cur_cap, "s_grow").unwrap();
+                let grow_bb = self.context.append_basic_block(function, "s_pushc_grow");
+                let done_bb = self.context.append_basic_block(function, "s_pushc_done");
+                builder.build_conditional_branch(need_grow, grow_bb, done_bb).ok();
+                builder.position_at_end(grow_bb);
+                let new_cap = builder.build_int_mul(cur_cap, self.i64_type.const_int(2, false), "s_ncap").unwrap();
+                let alloc_sz = builder.build_int_add(new_cap, self.i64_type.const_int(1, false), "s_asz").unwrap();
+                let cur_data = builder.build_load(ptr_type, data_slot, "s_data_g").unwrap().into_pointer_value();
+                let new_data = builder.build_call(realloc_fn(), &[cur_data.into(), alloc_sz.into()], "s_realloc").unwrap().try_as_basic_value().basic().unwrap().into_pointer_value();
+                builder.build_store(cap_ptr, new_cap).ok();
+                builder.build_store(data_slot, new_data).ok();
+                builder.build_unconditional_branch(done_bb).ok();
+                builder.position_at_end(done_bb);
+                let data_ptr = builder.build_load(ptr_type, data_slot, "s_data").unwrap().into_pointer_value();
+                let dst = unsafe { builder.build_gep(self.i8_type, data_ptr, &[cur_len], "s_dst").unwrap() };
+                let ch8 = if ch.get_type().get_bit_width() > 8 {
+                    builder.build_int_truncate(ch, self.i8_type, "s_tr").unwrap()
+                } else {
+                    ch
+                };
+                builder.build_store(dst, ch8).ok();
+                let nul_p = unsafe { builder.build_gep(self.i8_type, data_ptr, &[new_len], "s_nul").unwrap() };
+                builder.build_store(nul_p, self.i8_type.const_int(0, false)).ok();
+                builder.build_store(hdr_ptr, new_len).ok();
+                Some(true)
+            }
+            "__rono_str_push_str" => {
+                let src_int = val_stack.pop_str().or_else(|| val_stack.pop_int()).unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let src_ptr = builder.build_int_to_ptr(src_int, ptr_type, "s_src").unwrap();
+                let add_len = builder.build_call(strlen_fn(), &[src_ptr.into()], "s_alen").unwrap().try_as_basic_value().basic().unwrap().into_int_value();
+                let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
+                let cap_ptr = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(1, false)], "s_cap_p").unwrap() };
+                let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
+                let cur_len = builder.build_load(self.i64_type, hdr_ptr, "s_len").unwrap().into_int_value();
+                let cur_cap = builder.build_load(self.i64_type, cap_ptr, "s_cap").unwrap().into_int_value();
+                let new_len = builder.build_int_add(cur_len, add_len, "s_nlen").unwrap();
+                let need_grow = builder.build_int_compare(IntPredicate::SGT, new_len, cur_cap, "s_grow").unwrap();
+                let grow_bb = self.context.append_basic_block(function, "s_pushs_grow");
+                let done_bb = self.context.append_basic_block(function, "s_pushs_done");
+                builder.build_conditional_branch(need_grow, grow_bb, done_bb).ok();
+                builder.position_at_end(grow_bb);
+                let doubled = builder.build_int_mul(cur_cap, self.i64_type.const_int(2, false), "s_dbl").unwrap();
+                let gt_d = builder.build_int_compare(IntPredicate::SGT, new_len, doubled, "s_gtd").unwrap();
+                let new_cap = builder.build_select(gt_d, new_len, doubled, "s_ncap").unwrap().into_int_value();
+                let alloc_sz = builder.build_int_add(new_cap, self.i64_type.const_int(1, false), "s_asz").unwrap();
+                let cur_data = builder.build_load(ptr_type, data_slot, "s_data_g").unwrap().into_pointer_value();
+                let new_data = builder.build_call(realloc_fn(), &[cur_data.into(), alloc_sz.into()], "s_realloc").unwrap().try_as_basic_value().basic().unwrap().into_pointer_value();
+                builder.build_store(cap_ptr, new_cap).ok();
+                builder.build_store(data_slot, new_data).ok();
+                builder.build_unconditional_branch(done_bb).ok();
+                builder.position_at_end(done_bb);
+                let data_ptr = builder.build_load(ptr_type, data_slot, "s_data").unwrap().into_pointer_value();
+                let dst = unsafe { builder.build_gep(self.i8_type, data_ptr, &[cur_len], "s_dst").unwrap() };
+                let copy_sz = builder.build_int_add(add_len, self.i64_type.const_int(1, false), "s_csz").unwrap();
+                builder.build_call(memcpy_fn(), &[dst.into(), src_ptr.into(), copy_sz.into()], "s_cpy").ok();
+                builder.build_store(hdr_ptr, new_len).ok();
+                Some(true)
+            }
+            "__rono_str_pop" => {
+                let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
+                let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
+                let cur_len = builder.build_load(self.i64_type, hdr_ptr, "s_len").unwrap().into_int_value();
+                let has_elem = builder.build_int_compare(IntPredicate::SGT, cur_len, self.i64_type.const_int(0, false), "s_has").unwrap();
+                let res_alloca = builder.build_alloca(self.i64_type, "s_pop_r").unwrap();
+                builder.build_store(res_alloca, self.i64_type.const_int(0, false)).ok();
+                let pop_bb = self.context.append_basic_block(function, "s_pop_do");
+                let done_bb = self.context.append_basic_block(function, "s_pop_done");
+                builder.build_conditional_branch(has_elem, pop_bb, done_bb).ok();
+                builder.position_at_end(pop_bb);
+                let new_len = builder.build_int_sub(cur_len, self.i64_type.const_int(1, false), "s_nlen").unwrap();
+                let data_ptr = builder.build_load(ptr_type, data_slot, "s_data").unwrap().into_pointer_value();
+                let bp = unsafe { builder.build_gep(self.i8_type, data_ptr, &[new_len], "s_bp").unwrap() };
+                let ch = builder.build_load(self.i8_type, bp, "s_ch").unwrap().into_int_value();
+                let ch64 = builder.build_int_z_extend(ch, self.i64_type, "s_ch64").unwrap();
+                builder.build_store(bp, self.i8_type.const_int(0, false)).ok();
+                builder.build_store(hdr_ptr, new_len).ok();
+                builder.build_store(res_alloca, ch64).ok();
+                builder.build_unconditional_branch(done_bb).ok();
+                builder.position_at_end(done_bb);
+                let out = builder.build_load(self.i64_type, res_alloca, "s_pop_out").unwrap().into_int_value();
+                val_stack.push_int(out);
+                Some(true)
+            }
+            "__rono_str_clear" => {
+                let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
+                let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
+                let data_ptr = builder.build_load(ptr_type, data_slot, "s_data").unwrap().into_pointer_value();
+                builder.build_store(data_ptr, self.i8_type.const_int(0, false)).ok();
+                builder.build_store(hdr_ptr, self.i64_type.const_int(0, false)).ok();
+                Some(true)
+            }
+            "__rono_str_as_ptr" => {
+                let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
+                let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
+                let data_ptr = builder.build_load(ptr_type, data_slot, "s_data").unwrap().into_pointer_value();
+                let p_int = builder.build_ptr_to_int(data_ptr, self.i64_type, "s_p_int").unwrap();
+                val_stack.push_str(p_int);
+                Some(true)
+            }
+            _ => None,
+        }
     }
 }

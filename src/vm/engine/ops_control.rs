@@ -39,12 +39,26 @@ impl IrisEngine {
     }
 
     pub(super) fn handle_loop_start_marker(&mut self) -> Result<(), EngineError> {
-
+        let rid = self.read_u16()?;
+        let cursor = self.data_stack_cursors[0];
+        self.region_stack.push((rid, cursor));
         Ok(())
     }
 
     pub(super) fn handle_loop_end_marker(&mut self) -> Result<(), EngineError> {
-
+        let rid = self.read_u16()?;
+        let old_cursor = self.data_stack_cursors[0];
+        if let Some(pos) = self.region_stack.iter().rposition(|(r, _)| *r == rid) {
+            let (_, saved_cursor) = self.region_stack.remove(pos);
+            self.region_stack.truncate(pos);
+            let base = self.data_stacks[0].as_ptr() as usize;
+            let lo = base + saved_cursor;
+            let hi = base + old_cursor;
+            if hi > lo && !self.struct_string_fields.is_empty() {
+                self.struct_string_fields.retain(|(addr, _), _| !(*addr >= lo && *addr < hi));
+            }
+            self.data_stack_cursors[0] = saved_cursor;
+        }
         Ok(())
     }
 
@@ -54,7 +68,32 @@ impl IrisEngine {
     }
 
     pub(super) fn handle_table_switch(&mut self) -> Result<(), EngineError> {
-        Err(EngineError::InvalidOperand("TableSwitch is not implemented".to_string()))
+        let case_count = self.read_u16()? as usize;
+        let default_ip = self.read_u32()? as usize;
+        let mut matched_ip: Option<usize> = None;
+        let scrut = self.pop_stack()?;
+        let scrut_i64 = match scrut {
+            Value::I64(v) => v,
+            Value::I32(v) => v as i64,
+            Value::I16(v) => v as i64,
+            Value::I8(v) => v as i64,
+            Value::U64(v) => v as i64,
+            Value::U32(v) => v as i64,
+            Value::U16(v) => v as i64,
+            Value::U8(v) => v as i64,
+            Value::Bool(b) => if b { 1 } else { 0 },
+            _ => i64::MIN,
+        };
+        for _ in 0..case_count {
+            let case_val = self.read_i64()?;
+            let target_ip = self.read_u32()? as usize;
+            if matched_ip.is_none() && case_val == scrut_i64 {
+                matched_ip = Some(target_ip);
+            }
+        }
+        let frame = self.current_frame_mut()?;
+        frame.ip = matched_ip.unwrap_or(default_ip);
+        Ok(())
     }
 
     pub(super) fn handle_lookup_switch(&mut self) -> Result<(), EngineError> {
@@ -102,8 +141,11 @@ impl IrisEngine {
         Ok(())
     }
 
-        pub(super) fn handle_call_function(&mut self) -> Result<(), EngineError> {
+    pub(super) fn handle_call_function(&mut self) -> Result<(), EngineError> {
         let arg_count = self.read_byte()? as usize;
+        if arg_count >= self.stack.len() {
+            return Err(EngineError::StackUnderflow);
+        }
         let callee_pos = self.stack.len() - 1 - arg_count;
         let callee = self.stack[callee_pos].clone();
 

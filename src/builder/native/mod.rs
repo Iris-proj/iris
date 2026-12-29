@@ -90,6 +90,17 @@ impl<'ctx> NativeCompiler<'ctx> {
             .ok_or_else(|| format!("Failed to compile Paper '{}' to native LLVM IR", paper.name))
     }
 
+    pub fn predeclare_papers_pure(&mut self, papers: &[Paper]) {
+        for paper in papers {
+            if let Some(sz) = paper.return_struct_size {
+                self.rfc.return_struct_sizes.insert(paper.name.clone(), sz);
+            }
+        }
+        for paper in papers {
+            self.rfc.predeclare_paper_pure(paper);
+        }
+    }
+
     pub fn compile_paper_pure(&mut self, paper: &Paper) -> Result<FunctionValue<'ctx>, String> {
         self.rfc.compile_paper_function_pure(paper)
             .ok_or_else(|| format!("Failed to compile Paper '{}' to pure native LLVM IR", paper.name))
@@ -230,6 +241,9 @@ impl<'ctx> NativeCompiler<'ctx> {
             cmd.arg("-march=native");
             cmd.arg("-ffast-math");
             cmd.arg("-Wno-override-module");
+            if cfg!(target_os = "linux") {
+                cmd.arg("-Wl,--as-needed");
+            }
             cmd.arg("-lm");
             cmd.arg("-ldl");
             for arg in &config.linker_args {
@@ -265,6 +279,9 @@ impl<'ctx> NativeCompiler<'ctx> {
         let std_lib_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/iris_std/libiris_std.a");
         if std_lib_path.exists() {
             cmd.arg(&std_lib_path);
+            if cfg!(target_os = "linux") {
+                cmd.arg("-Wl,--as-needed");
+            }
             cmd.arg("-lm");
             cmd.arg("-ldl");
         }

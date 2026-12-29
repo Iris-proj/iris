@@ -492,13 +492,29 @@ impl IrisEngine {
         match (array_val, index_val) {
             (Value::Array(arr), Value::I64(idx)) => {
                 let array = arr.borrow();
+                if idx < 0 {
+                    return Err(EngineError::IndexOutOfBounds);
+                }
                 let u_idx = idx as usize;
                 if u_idx >= array.len() {
                     return Err(EngineError::IndexOutOfBounds);
                 }
                 self.stack.push(array[u_idx].clone());
             }
-            _ => return Err(EngineError::TypeMismatch("GetIndex requires an array and an integer index.".to_string())),
+            (Value::Str(s), Value::I64(idx)) => {
+                let bytes = s.as_bytes();
+                if idx < 0 || (idx as usize) >= bytes.len() {
+                    return Err(EngineError::IndexOutOfBounds);
+                }
+                self.stack.push(Value::I64(bytes[idx as usize] as i64));
+            }
+            (Value::SmallStr { len, data }, Value::I64(idx)) => {
+                if idx < 0 || (idx as usize) >= len as usize {
+                    return Err(EngineError::IndexOutOfBounds);
+                }
+                self.stack.push(Value::I64(data[idx as usize] as i64));
+            }
+            _ => return Err(EngineError::TypeMismatch("GetIndex requires an array or string and an integer index.".to_string())),
         }
         Ok(())
     }
@@ -591,6 +607,33 @@ impl IrisEngine {
 
     pub(super) fn handle_alloc_struct(&mut self) -> Result<(), EngineError> {
         let size = self.read_u16()? as usize;
+        if size == 0 {
+            match self.stack.last().cloned() {
+                Some(Value::Pointer(addr)) => {
+                    self.rc_counts.entry(addr).or_insert(1);
+                    return Ok(());
+                }
+                Some(Value::RawMemory(mem)) => {
+                    let key = Rc::as_ptr(&mem) as usize;
+                    self.rc_counts.entry(key).or_insert(1);
+                    return Ok(());
+                }
+                _ => {
+                    let bytes = match self.stack.last().and_then(crate::vm::gpu::encode_own_scalar) {
+                        Some(encoded) => {
+                            let _ = self.stack.pop();
+                            encoded
+                        }
+                        None => vec![0u8; 64],
+                    };
+                    let mem = Rc::new(RefCell::new(bytes));
+                    let key = Rc::as_ptr(&mem) as usize;
+                    self.rc_counts.insert(key, 1);
+                    self.stack.push(Value::RawMemory(mem));
+                    return Ok(());
+                }
+            }
+        }
         self.stack.push(Value::RawMemory(Rc::new(RefCell::new(vec![0u8; size.max(16)]))));
         Ok(())
     }
@@ -602,6 +645,10 @@ impl IrisEngine {
         match target {
             Value::Pointer(addr) => {
                 self.check_not_freed(addr)?;
+                if let Some(s) = self.struct_string_fields.get(&(addr, offset)).cloned() {
+                    self.stack.push(s);
+                    return Ok(());
+                }
                 let sz = (size_code as usize / 8).max(1);
                 if cfg!(debug_assertions) && !self.is_valid_data_stack_ptr(addr + offset, sz) {
                     return Err(EngineError::IndexOutOfBounds);
@@ -619,6 +666,11 @@ impl IrisEngine {
                 Ok(())
             }
             Value::RawMemory(mem) => {
+                let mem_key = Rc::as_ptr(&mem) as usize;
+                if let Some(s) = self.struct_string_fields.get(&(mem_key, offset)).cloned() {
+                    self.stack.push(s);
+                    return Ok(());
+                }
                 let bytes = mem.borrow();
                 match size_code {
                     8 => {
@@ -656,6 +708,11 @@ impl IrisEngine {
         match target {
             Value::Pointer(addr) => {
                 self.check_not_freed(addr)?;
+                if matches!(val, Value::Str(_) | Value::SmallStr { .. }) {
+                    self.struct_string_fields.insert((addr, offset), val);
+                    return Ok(());
+                }
+                self.struct_string_fields.remove(&(addr, offset));
                 let sz = (size_code as usize / 8).max(1);
                 if cfg!(debug_assertions) && !self.is_valid_data_stack_ptr(addr + offset, sz) {
                     return Err(EngineError::IndexOutOfBounds);
@@ -675,6 +732,12 @@ impl IrisEngine {
                 Ok(())
             }
             Value::RawMemory(mem) => {
+                let mem_key = Rc::as_ptr(&mem) as usize;
+                if matches!(val, Value::Str(_) | Value::SmallStr { .. }) {
+                    self.struct_string_fields.insert((mem_key, offset), val);
+                    return Ok(());
+                }
+                self.struct_string_fields.remove(&(mem_key, offset));
                 let mut bytes = mem.borrow_mut();
                 let sz = (size_code as usize / 8).max(1);
                 if bytes.len() < offset + sz {
@@ -702,7 +765,122 @@ impl IrisEngine {
     }
 
     pub(super) fn handle_call_method(&mut self) -> Result<(), EngineError> {
-        let _method_index = self.read_u16()?;
+        let const_idx = self.read_u16()? as usize;
+        let arg_count = self.read_byte()? as usize;
+        let name_val = self.current_frame()?.function.constants.get(const_idx).cloned();
+        let Some(Value::Str(name)) = name_val else {
+            return Ok(());
+        };
+        if let Some(paper) = self.papers.get(name.as_str()).cloned() {
+            let context = inkwell::context::Context::create();
+            let module = context.create_module(&paper.name);
+            let rfc = crate::builder::compiler::RuntimeFunctionCompiler::new(&context, module);
+            let chunk = rfc
+                .ivm_compile_with_structs(paper.clone(), &self.struct_sizes)
+                .ok_or_else(|| EngineError::InvalidOperand("Failed to compile called Paper".into()))?;
+            let func = Rc::new(Function::new_bytecode(paper.name.clone(), arg_count, chunk.code, chunk.constants));
+            self.push_frame(func, arg_count)?;
+            return Ok(());
+        }
+        let val_to_str = |v: &Value| -> Option<String> {
+            match v {
+                Value::Str(s) => Some(s.to_string()),
+                Value::SmallStr { len, data } => {
+                    std::str::from_utf8(&data[..*len as usize]).ok().map(|s| s.to_string())
+                }
+                _ => None,
+            }
+        };
+        match name.as_str() {
+            "__rono_str_len" if arg_count >= 1 => {
+                let v = self.pop_stack()?;
+                for _ in 1..arg_count { let _ = self.pop_stack(); }
+                let len = val_to_str(&v).map(|s| s.len() as i64).unwrap_or(0);
+                self.stack.push(Value::I64(len));
+            }
+            "__rono_str_concat" if arg_count >= 2 => {
+                let b = self.pop_stack()?;
+                let a = self.pop_stack()?;
+                for _ in 2..arg_count { let _ = self.pop_stack(); }
+                let out = format!(
+                    "{}{}",
+                    val_to_str(&a).unwrap_or_default(),
+                    val_to_str(&b).unwrap_or_default()
+                );
+                self.stack.push(Value::Str(Rc::new(out)));
+            }
+            "__rono_str_eq" if arg_count >= 2 => {
+                let b = self.pop_stack()?;
+                let a = self.pop_stack()?;
+                for _ in 2..arg_count { let _ = self.pop_stack(); }
+                self.stack.push(Value::Bool(val_to_str(&a) == val_to_str(&b)));
+            }
+            "__rono_str_slice" if arg_count >= 3 => {
+                let end_v = self.pop_stack()?;
+                let start_v = self.pop_stack()?;
+                let s_v = self.pop_stack()?;
+                for _ in 3..arg_count { let _ = self.pop_stack(); }
+                let s = val_to_str(&s_v).unwrap_or_default();
+                let start = match start_v { Value::I64(n) => n.max(0) as usize, _ => 0 }.min(s.len());
+                let end = match end_v { Value::I64(n) => n.max(0) as usize, _ => s.len() }.min(s.len());
+                let sliced = if start <= end { s[start..end].to_string() } else { String::new() };
+                self.stack.push(Value::Str(Rc::new(sliced)));
+            }
+            "__iris_own_dup" if arg_count >= 1 => {
+                let v = self.pop_stack()?;
+                match &v {
+                    Value::Pointer(addr) if *addr != 0 => {
+                        *self.rc_counts.entry(*addr).or_insert(1) += 1;
+                    }
+                    Value::RawMemory(mem) => {
+                        let key = Rc::as_ptr(mem) as usize;
+                        *self.rc_counts.entry(key).or_insert(1) += 1;
+                    }
+                    _ => {}
+                }
+            }
+            "__iris_weak_ref" if arg_count >= 1 => {
+                let v = self.pop_stack()?;
+                let key = match &v {
+                    Value::Pointer(addr) if *addr != 0 => Some(*addr),
+                    Value::RawMemory(mem) => Some(Rc::as_ptr(mem) as usize),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    self.rc_counts.entry(k).or_insert(1);
+                }
+            }
+            "__iris_weak_load" if arg_count >= 1 => {
+                let v = self.pop_stack()?;
+                let alive = match &v {
+                    Value::Pointer(addr) if *addr != 0 => self.rc_counts.contains_key(addr),
+                    Value::RawMemory(mem) => {
+                        let key = Rc::as_ptr(mem) as usize;
+                        self.rc_counts.contains_key(&key)
+                    }
+                    _ => false,
+                };
+                if alive {
+                    self.stack.push(v);
+                } else {
+                    self.stack.push(Value::Null);
+                }
+            }
+            "__iris_fence_acq" => {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            }
+            "__iris_fence_rel" => {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            }
+            "__iris_fence_acqrel" => {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::AcqRel);
+            }
+            "__iris_fence_seqcst" => {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            "__iris_fence_relaxed" => {}
+            _ => {}
+        }
         Ok(())
     }
 
@@ -714,17 +892,37 @@ impl IrisEngine {
 
     pub(super) fn handle_free_raw(&mut self) -> Result<(), EngineError> {
         let val = self.pop_stack()?;
-        #[cfg(debug_assertions)]
-        if let Value::Pointer(addr) = val {
-            if addr != 0 && !self.freed_ptrs.insert(addr) {
-                return Err(EngineError::InvalidOperand(format!(
-                    "Double-free detected on raw pointer 0x{:x}",
-                    addr
-                )));
+        match val {
+            Value::Pointer(addr) if addr != 0 => {
+                if let Some(cnt) = self.rc_counts.get_mut(&addr) {
+                    if *cnt > 1 {
+                        *cnt -= 1;
+                        return Ok(());
+                    }
+                    self.rc_counts.remove(&addr);
+                }
+                self.struct_string_fields.retain(|(a, _), _| *a != addr);
+                #[cfg(debug_assertions)]
+                if !self.freed_ptrs.insert(addr) {
+                    return Err(EngineError::InvalidOperand(format!(
+                        "Double-free detected on raw pointer 0x{:x}",
+                        addr
+                    )));
+                }
             }
+            Value::RawMemory(mem) => {
+                let key = Rc::as_ptr(&mem) as usize;
+                if let Some(cnt) = self.rc_counts.get_mut(&key) {
+                    if *cnt > 1 {
+                        *cnt -= 1;
+                        return Ok(());
+                    }
+                    self.rc_counts.remove(&key);
+                }
+                self.struct_string_fields.retain(|(a, _), _| *a != key);
+            }
+            _ => {}
         }
-        #[cfg(not(debug_assertions))]
-        let _ = val;
         Ok(())
     }
 
