@@ -1,6 +1,6 @@
 use super::*;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(unused)]
 pub extern "C" fn iris_print_logic(engine: *mut IrisEngine) {
     unsafe {
@@ -32,28 +32,30 @@ pub extern "C" fn iris_print_logic(engine: *mut IrisEngine) {
         }
     }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_push_f32_logic(engine: *mut IrisEngine, value: f32) {
     unsafe {
         (&mut *engine).stack.push(Value::F32(value));
     }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_push_f64_logic(engine: *mut IrisEngine, value: f64) {
     unsafe {
         (&mut *engine).stack.push(Value::F64(value));
     }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_push_str(engine: *mut IrisEngine, str_ptr: *const u8, len: usize) {
     unsafe {
         let slice = std::slice::from_raw_parts(str_ptr, len);
         if let Ok(s) = std::str::from_utf8(slice) {
-            (*engine).stack.push(Value::Str(std::rc::Rc::new(s.to_string())));
+            (*engine)
+                .stack
+                .push(Value::Str(std::rc::Rc::new(s.to_string())));
         }
     }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_push_bool_logic(engine: *mut IrisEngine, value: bool) {
     unsafe {
         let engine_ref = &mut *engine;
@@ -61,7 +63,7 @@ pub extern "C" fn iris_push_bool_logic(engine: *mut IrisEngine, value: bool) {
         engine_ref.stack.push(Value::Bool(value));
     }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_push_i32_logic(engine: *mut IrisEngine, value: i32) {
     unsafe {
         let engine_ref = &mut *engine;
@@ -69,7 +71,7 @@ pub extern "C" fn iris_push_i32_logic(engine: *mut IrisEngine, value: i32) {
         engine_ref.stack.push(Value::I32(value));
     }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_push_i64_logic(engine: *mut IrisEngine, value: i64) {
     unsafe {
         let engine_ref = &mut *engine;
@@ -77,19 +79,19 @@ pub extern "C" fn iris_push_i64_logic(engine: *mut IrisEngine, value: i64) {
         engine_ref.stack.push(Value::I64(value));
     }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_get_global_id(engine: *mut IrisEngine) -> i64 {
     unsafe { (*engine).global_id as i64 }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_get_thread_idx(engine: *mut IrisEngine) -> i64 {
     unsafe { (*engine).thread_idx as i64 }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_get_block_idx(engine: *mut IrisEngine) -> i64 {
     unsafe { (*engine).block_idx as i64 }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn iris_spawn_detached(name_ptr: *const u8, name_len: usize) {
     let slice = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
     if let Ok(name) = std::str::from_utf8(slice) {
