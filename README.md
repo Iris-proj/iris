@@ -58,7 +58,7 @@ flowchart TD
 ### Requirements
 
 - **Rust** (Edition 2021, MSRV 1.70+)
-- **LLVM** (v22 or compatible with `llvm-sys` / `inkwell`)
+- **LLVM** (v23 or compatible with `llvm-sys` / `inkwell`)
 - **Vulkan SDK** (Optional, required for hardware GPU compute dispatch via `ash`)
 - Standard C compiler / linker (`cc`, `clang`, or `gcc`) for linking native executables
 
@@ -77,7 +77,7 @@ The compiled CLI binary will be available at `target/release/iris`.
 ## Command Line Interface (CLI)
 
 ```bash
-Iris v0.2.3
+Iris v0.2.4
 Usage: iris <command> [<args>]
 
 Commands:
