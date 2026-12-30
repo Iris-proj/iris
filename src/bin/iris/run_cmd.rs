@@ -1,4 +1,4 @@
-use crate::cli::{RunCmd, TargetKind};
+use crate::cli::{OptLevel, RunCmd, TargetKind};
 use crate::lang::find_custom_lang;
 use crate::style;
 use iris::builder::paper::Paper;
@@ -7,19 +7,21 @@ use iris::vm::engine::IrisEngine;
 
 pub(crate) fn execute_run(cmd: RunCmd, extra_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(compiler_cmd) = find_custom_lang(&cmd.input) {
+        let opt_str = match cmd.opt {
+            OptLevel::None => "0",
+            OptLevel::Less => "1",
+            OptLevel::Default => "2",
+            OptLevel::Aggressive => "3",
+        };
         let mut proc = std::process::Command::new(&compiler_cmd);
-        if cmd.target.is_none() && extra_args.is_empty() {
-            proc.arg(&cmd.input);
-        } else {
-            proc.arg("--run");
-            if let Some(target) = cmd.target {
-                proc.args(["--target", &target.to_string()]);
-            }
-            if cmd.quiet {
-                proc.arg("-q");
-            }
-            proc.args(extra_args).arg(&cmd.input);
+        proc.args(["--run", "-O", opt_str]);
+        if let Some(target) = cmd.target {
+            proc.args(["--target", &target.to_string()]);
         }
+        if cmd.quiet {
+            proc.arg("-q");
+        }
+        proc.args(extra_args).arg(&cmd.input);
         let status = proc.status()?;
         if !status.success() {
             return Err(format!("Custom language runner '{}' failed with status {:?}", compiler_cmd, status.code()).into());

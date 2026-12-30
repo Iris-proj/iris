@@ -362,24 +362,22 @@ impl IrisEngine {
     }
 
     pub(super) fn handle_get_local_variable(&mut self, slot: usize) -> Result<(), EngineError> {
-        let stack_base = self.current_frame()?.stack_base;
-        let idx = stack_base + slot;
-        if idx >= self.stack.len() {
-            self.stack.resize(idx + 1, Value::Null);
+        let frame = self.current_frame_mut()?;
+        if slot >= frame.locals.len() {
+            frame.locals.resize(slot + 1, Value::Null);
         }
-        let value = self.stack[idx].clone();
+        let value = frame.locals[slot].clone();
         self.stack.push(value);
         Ok(())
     }
 
     pub(super) fn handle_set_local_variable(&mut self, slot: usize) -> Result<(), EngineError> {
         let value = self.pop_stack()?;
-        let stack_base = self.current_frame()?.stack_base;
-        let idx = stack_base + slot;
-        if idx >= self.stack.len() {
-            self.stack.resize(idx + 1, Value::Null);
+        let frame = self.current_frame_mut()?;
+        if slot >= frame.locals.len() {
+            frame.locals.resize(slot + 1, Value::Null);
         }
-        self.stack[idx] = value;
+        frame.locals[slot] = value;
         Ok(())
     }
 

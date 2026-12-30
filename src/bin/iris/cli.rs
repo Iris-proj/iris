@@ -219,8 +219,8 @@ pub(crate) struct BuildCmd {
     #[argh(
         option,
         short = 'O',
-        default = "OptLevel::Aggressive",
-        description = "optimization level: 0, 1, 2, 3 (default: 3)"
+        default = "OptLevel::Default",
+        description = "optimization level: 0, 1, 2, 3 (default: 2)"
     )]
     pub(crate) opt: OptLevel,
 
@@ -264,8 +264,8 @@ pub(crate) struct RunCmd {
     #[argh(
         option,
         short = 'O',
-        default = "OptLevel::Aggressive",
-        description = "optimization level for native/cpu: 0, 1, 2, 3 (default: 3)"
+        default = "OptLevel::Default",
+        description = "optimization level for native/cpu: 0, 1, 2, 3 (default: 2)"
     )]
     pub(crate) opt: OptLevel,
 

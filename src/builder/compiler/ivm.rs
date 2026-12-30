@@ -518,6 +518,15 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     Size::S32 => chunk.write(OpCode::ConvertFloat64ToInt32),
                     _ => chunk.write(OpCode::ConvertFloat64ToInt64),
                 },
+                Part::BinaryOperation(mode) => match mode {
+                    BinaryOperationType::And => chunk.write(OpCode::BitwiseAndInt64),
+                    BinaryOperationType::Or => chunk.write(OpCode::BitwiseOrInt64),
+                    BinaryOperationType::Xor => chunk.write(OpCode::BitwiseXorInt64),
+                    BinaryOperationType::LShift => chunk.write(OpCode::LeftShiftInt64),
+                    BinaryOperationType::RShift(signed) => {
+                        chunk.write(if signed { OpCode::RightShiftInt64 } else { OpCode::UnsignedRightShiftInt64 });
+                    }
+                },
                 _ => {}
             }
         }
