@@ -165,6 +165,7 @@ struct CallFrame {
     function: Rc<Function>,
     ip: usize,
     stack_base: usize,
+    locals: Vec<Value>,
 }
 
 impl CallFrame {
@@ -174,6 +175,7 @@ impl CallFrame {
             function,
             ip: 0,
             stack_base,
+            locals: Vec::new(),
         }
     }
 }
@@ -284,10 +286,13 @@ impl IrisEngine {
     }
 
     pub fn push_frame(&mut self, function: Rc<Function>, arg_count: usize) -> Result<(), EngineError> {
+        let stack_base = self.stack.len() - arg_count;
+        let locals = self.stack[stack_base..].to_vec();
         let frame = CallFrame {
             function,
             ip: 0,
-            stack_base: self.stack.len() - arg_count,
+            stack_base,
+            locals,
         };
         self.frames.push(frame);
         Ok(())
