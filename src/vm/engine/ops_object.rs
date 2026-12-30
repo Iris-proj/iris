@@ -790,13 +790,31 @@ impl IrisEngine {
             }
         };
         match name.as_str() {
-            "__rono_str_len" if arg_count >= 1 => {
+            "__iris_print" if arg_count >= 1 => {
+                let v = self.pop_stack()?;
+                for _ in 1..arg_count { let _ = self.pop_stack(); }
+                match &v {
+                    Value::Str(s) => print!("{}", s),
+                    Value::SmallStr { len, data } => {
+                        if let Ok(s) = std::str::from_utf8(&data[..*len as usize]) {
+                            print!("{}", s);
+                        } else {
+                            print!("{:?}", v);
+                        }
+                    }
+                    Value::I64(n) => print!("{}", n),
+                    Value::F64(f) => print!("{}", f),
+                    Value::Bool(b) => print!("{}", b),
+                    other => print!("{:?}", other),
+                }
+            }
+            "__iris_str_len" if arg_count >= 1 => {
                 let v = self.pop_stack()?;
                 for _ in 1..arg_count { let _ = self.pop_stack(); }
                 let len = val_to_str(&v).map(|s| s.len() as i64).unwrap_or(0);
                 self.stack.push(Value::I64(len));
             }
-            "__rono_str_concat" if arg_count >= 2 => {
+            "__iris_str_concat" if arg_count >= 2 => {
                 let b = self.pop_stack()?;
                 let a = self.pop_stack()?;
                 for _ in 2..arg_count { let _ = self.pop_stack(); }
@@ -807,13 +825,13 @@ impl IrisEngine {
                 );
                 self.stack.push(Value::Str(Rc::new(out)));
             }
-            "__rono_str_eq" if arg_count >= 2 => {
+            "__iris_str_eq" if arg_count >= 2 => {
                 let b = self.pop_stack()?;
                 let a = self.pop_stack()?;
                 for _ in 2..arg_count { let _ = self.pop_stack(); }
                 self.stack.push(Value::Bool(val_to_str(&a) == val_to_str(&b)));
             }
-            "__rono_str_slice" if arg_count >= 3 => {
+            "__iris_str_slice" if arg_count >= 3 => {
                 let end_v = self.pop_stack()?;
                 let start_v = self.pop_stack()?;
                 let s_v = self.pop_stack()?;
