@@ -279,7 +279,12 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
         let printf_fn = self.module.get_function("printf")
             .unwrap_or_else(|| self.module.add_function("printf", self.i32_type.fn_type(&[ptr_type.into()], true), None));
 
-        for part in paper.parts.clone() {
+        let stack_arrays = find_stack_arrays(&paper.parts);
+        let active_regions = find_active_regions(&paper.parts, &stack_arrays);
+        let mut stack_arr_locals: std::collections::HashMap<String, (inkwell::values::PointerValue<'ctx>, usize)> = std::collections::HashMap::new();
+        let mut stack_arr_vals: std::collections::HashMap<inkwell::values::IntValue<'ctx>, (inkwell::values::PointerValue<'ctx>, usize)> = std::collections::HashMap::new();
+        let mut pending_stack_arr: Option<(inkwell::values::PointerValue<'ctx>, usize)> = None;
+        for (part_idx, part) in paper.parts.clone().into_iter().enumerate() {
             match part {
                 Part::Print => {
                     if let Some(sval) = val_stack.pop_str() {
@@ -776,6 +781,12 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     }
                 },
                 Part::PushLocal(name) => {
+                    if let Some(&(data_ptr, size)) = stack_arr_locals.get(&name) {
+                        let data_int = builder.build_ptr_to_int(data_ptr, self.i64_type, "arr_stack_int").unwrap();
+                        stack_arr_vals.insert(data_int, (data_ptr, size));
+                        val_stack.push_int(data_int);
+                        continue;
+                    }
                     let alloca = locals_map.entry(name.clone()).or_insert_with(|| {
                         entry_alloca(self.i64_type.into(), &name)
                     });
@@ -793,6 +804,9 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     }
                 },
                 Part::StoreLocal(name) => {
+                    if let Some(info) = pending_stack_arr.take() {
+                        stack_arr_locals.insert(name.clone(), info);
+                    }
                     let alloca = locals_map.entry(name.clone()).or_insert_with(|| {
                         entry_alloca(self.i64_type.into(), "loc")
                     });
@@ -835,52 +849,79 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     val_stack.push_int(ptr_int);
                 },
                 Part::CreateArray { size, .. } => {
-                    let cap = std::cmp::max(size, 4) * 2;
-                    let (hdr_ptr, data_ptr) = if let Some(&region) = region_stack.last() {
-                        let hdr_i = self.emit_region_alloc_inline(&builder, function, region, 24, 8);
-                        let data_i = self.emit_region_alloc_inline(&builder, function, region, (cap * 8) as u64, 8);
-                        (
-                            builder.build_int_to_ptr(hdr_i, ptr_type, "arr_hdr").unwrap(),
-                            builder.build_int_to_ptr(data_i, ptr_type, "arr_data").unwrap(),
-                        )
+                    if stack_arrays.contains(&part_idx) {
+                        let data_ty = self.i64_type.array_type(size as u32);
+                        let data_ptr = entry_alloca(data_ty.into(), "arr_data_stack");
+                        let mut init_vals = Vec::with_capacity(size);
+                        for _ in 0..size {
+                            init_vals.push(val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false)));
+                        }
+                        init_vals.reverse();
+                        for (idx, v) in init_vals.into_iter().enumerate() {
+                            let slot = unsafe { builder.build_gep(self.i64_type, data_ptr, &[self.i64_type.const_int(idx as u64, false)], "elem_p").unwrap() };
+                            let v64 = if v.get_type() == self.i64_type {
+                                v
+                            } else {
+                                builder.build_int_s_extend(v, self.i64_type, "arr_init_ext").unwrap_or(v)
+                            };
+                            builder.build_store(slot, v64).ok();
+                        }
+                        let data_int = builder.build_ptr_to_int(data_ptr, self.i64_type, "arr_stack_int").unwrap();
+                        pending_stack_arr = Some((data_ptr, size));
+                        stack_arr_vals.insert(data_int, (data_ptr, size));
+                        val_stack.push_int(data_int);
                     } else {
-                        let malloc_fn = self.module.get_function("malloc").unwrap_or_else(|| {
-                            self.module.add_function("malloc", ptr_type.fn_type(&[self.i64_type.into()], false), None)
-                        });
-                        let hdr_call = builder.build_call(malloc_fn, &[self.i64_type.const_int(24, false).into()], "arr_hdr").unwrap();
-                        let hdr_p = hdr_call.try_as_basic_value().basic().unwrap().into_pointer_value();
-                        let data_call = builder.build_call(malloc_fn, &[self.i64_type.const_int((cap * 8) as u64, false).into()], "arr_data").unwrap();
-                        let data_p = data_call.try_as_basic_value().basic().unwrap().into_pointer_value();
-                        (hdr_p, data_p)
-                    };
-                    let len_ptr = hdr_ptr;
-                    let cap_ptr = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(1, false)], "cap_p").unwrap() };
-                    let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
-                    builder.build_store(len_ptr, self.i64_type.const_int(size as u64, false)).ok();
-                    builder.build_store(cap_ptr, self.i64_type.const_int(cap as u64, false)).ok();
-                    builder.build_store(data_slot, data_ptr).ok();
-                    let mut init_vals = Vec::with_capacity(size);
-                    for _ in 0..size {
-                        init_vals.push(val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false)));
-                    }
-                    init_vals.reverse();
-                    for (idx, v) in init_vals.into_iter().enumerate() {
-                        let slot = unsafe { builder.build_gep(self.i64_type, data_ptr, &[self.i64_type.const_int(idx as u64, false)], "elem_p").unwrap() };
-                        let v64 = if v.get_type() == self.i64_type {
-                            v
+                        let cap = std::cmp::max(size, 4) * 2;
+                        let (hdr_ptr, data_ptr) = if let Some(&region) = region_stack.last() {
+                            let hdr_i = self.emit_region_alloc_inline(&builder, function, region, 24, 8);
+                            let data_i = self.emit_region_alloc_inline(&builder, function, region, (cap * 8) as u64, 8);
+                            (
+                                builder.build_int_to_ptr(hdr_i, ptr_type, "arr_hdr").unwrap(),
+                                builder.build_int_to_ptr(data_i, ptr_type, "arr_data").unwrap(),
+                            )
                         } else {
-                            builder.build_int_s_extend(v, self.i64_type, "arr_init_ext").unwrap_or(v)
+                            let malloc_fn = self.module.get_function("malloc").unwrap_or_else(|| {
+                                self.module.add_function("malloc", ptr_type.fn_type(&[self.i64_type.into()], false), None)
+                            });
+                            let hdr_call = builder.build_call(malloc_fn, &[self.i64_type.const_int(24, false).into()], "arr_hdr").unwrap();
+                            let hdr_p = hdr_call.try_as_basic_value().basic().unwrap().into_pointer_value();
+                            let data_call = builder.build_call(malloc_fn, &[self.i64_type.const_int((cap * 8) as u64, false).into()], "arr_data").unwrap();
+                            let data_p = data_call.try_as_basic_value().basic().unwrap().into_pointer_value();
+                            (hdr_p, data_p)
                         };
-                        builder.build_store(slot, v64).ok();
+                        let len_ptr = hdr_ptr;
+                        let cap_ptr = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(1, false)], "cap_p").unwrap() };
+                        let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
+                        builder.build_store(len_ptr, self.i64_type.const_int(size as u64, false)).ok();
+                        builder.build_store(cap_ptr, self.i64_type.const_int(cap as u64, false)).ok();
+                        builder.build_store(data_slot, data_ptr).ok();
+                        let mut init_vals = Vec::with_capacity(size);
+                        for _ in 0..size {
+                            init_vals.push(val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false)));
+                        }
+                        init_vals.reverse();
+                        for (idx, v) in init_vals.into_iter().enumerate() {
+                            let slot = unsafe { builder.build_gep(self.i64_type, data_ptr, &[self.i64_type.const_int(idx as u64, false)], "elem_p").unwrap() };
+                            let v64 = if v.get_type() == self.i64_type {
+                                v
+                            } else {
+                                builder.build_int_s_extend(v, self.i64_type, "arr_init_ext").unwrap_or(v)
+                            };
+                            builder.build_store(slot, v64).ok();
+                        }
+                        let hdr_int = builder.build_ptr_to_int(hdr_ptr, self.i64_type, "arr_int").unwrap();
+                        val_stack.push_int(hdr_int);
                     }
-                    let hdr_int = builder.build_ptr_to_int(hdr_ptr, self.i64_type, "arr_int").unwrap();
-                    val_stack.push_int(hdr_int);
                 },
                 Part::GetArrayLength => {
                     let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
-                    let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
-                    let len_val = builder.build_load(self.i64_type, hdr_ptr, "arr_len").unwrap().into_int_value();
-                    val_stack.push_int(len_val);
+                    if let Some(&(_, size)) = stack_arr_vals.get(&hdr_int) {
+                        val_stack.push_int(self.i64_type.const_int(size as u64, false));
+                    } else {
+                        let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
+                        let len_val = builder.build_load(self.i64_type, hdr_ptr, "arr_len").unwrap().into_int_value();
+                        val_stack.push_int(len_val);
+                    }
                 },
                 Part::ResizeArray => {
                     let realloc_fn = self.module.get_function("realloc").unwrap_or_else(|| {
@@ -913,9 +954,13 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 Part::GetArrayElement => {
                     let idx = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                     let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
-                    let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
-                    let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
-                    let data_ptr = builder.build_load(ptr_type, data_slot, "arr_data").unwrap().into_pointer_value();
+                    let data_ptr = if let Some(&(dp, _)) = stack_arr_vals.get(&hdr_int) {
+                        dp
+                    } else {
+                        let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
+                        let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
+                        builder.build_load(ptr_type, data_slot, "arr_data").unwrap().into_pointer_value()
+                    };
                     let elem_ptr = unsafe { builder.build_gep(self.i64_type, data_ptr, &[idx], "elem_p").unwrap() };
                     let val = builder.build_load(self.i64_type, elem_ptr, "elem_v").unwrap().into_int_value();
                     val_stack.push_int(val);
@@ -924,9 +969,13 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     let val = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                     let idx = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                     let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
-                    let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
-                    let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
-                    let data_ptr = builder.build_load(ptr_type, data_slot, "arr_data").unwrap().into_pointer_value();
+                    let data_ptr = if let Some(&(dp, _)) = stack_arr_vals.get(&hdr_int) {
+                        dp
+                    } else {
+                        let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "arr_hdr").unwrap();
+                        let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "data_p").unwrap() };
+                        builder.build_load(ptr_type, data_slot, "arr_data").unwrap().into_pointer_value()
+                    };
                     let elem_ptr = unsafe { builder.build_gep(self.i64_type, data_ptr, &[idx], "elem_p").unwrap() };
                     let v64 = if val.get_type() == self.i64_type {
                         val
@@ -1355,18 +1404,22 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     val_stack.push_int(ptr_int);
                 },
                 Part::RegionEnter(region) => {
-                    region_stack.push(region);
-                    let f = self.get_or_declare_std_function("__iris_std_region_enter").unwrap();
-                    let rid = self.i16_type.const_int(region as u64, false);
-                    let _ = builder.build_call(f, &[rid.into()], "region_enter");
+                    if active_regions.contains(&region) {
+                        region_stack.push(region);
+                        let f = self.get_or_declare_std_function("__iris_std_region_enter").unwrap();
+                        let rid = self.i16_type.const_int(region as u64, false);
+                        let _ = builder.build_call(f, &[rid.into()], "region_enter");
+                    }
                 },
                 Part::RegionExit(region) => {
-                    if let Some(pos) = region_stack.iter().rposition(|&r| r == region) {
-                        region_stack.remove(pos);
+                    if active_regions.contains(&region) {
+                        if let Some(pos) = region_stack.iter().rposition(|&r| r == region) {
+                            region_stack.remove(pos);
+                        }
+                        let f = self.get_or_declare_std_function("__iris_std_region_exit").unwrap();
+                        let rid = self.i16_type.const_int(region as u64, false);
+                        let _ = builder.build_call(f, &[rid.into()], "region_exit");
                     }
-                    let f = self.get_or_declare_std_function("__iris_std_region_exit").unwrap();
-                    let rid = self.i16_type.const_int(region as u64, false);
-                    let _ = builder.build_call(f, &[rid.into()], "region_exit");
                 },
                 Part::RegionAlloc { region, size, align } => {
                     let ptr_int = self.emit_region_alloc_inline(&builder, function, region, size, align);
@@ -1894,4 +1947,74 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
             _ => None,
         }
     }
+}
+
+fn find_stack_arrays(parts: &[Part]) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    if parts.iter().any(|p| matches!(p, Part::ResizeArray)) {
+        return out;
+    }
+    for (i, p) in parts.iter().enumerate() {
+        let Part::CreateArray { size, .. } = p else {
+            continue;
+        };
+        if *size == 0 || *size > 1024 {
+            continue;
+        }
+        let Some(Part::StoreLocal(name)) = parts.get(i + 1) else {
+            continue;
+        };
+        let store_count = parts
+            .iter()
+            .filter(|q| matches!(q, Part::StoreLocal(n) if n == name))
+            .count();
+        if store_count != 1 {
+            continue;
+        }
+        let escapes = parts.iter().enumerate().any(|(j, q)| {
+            if !matches!(q, Part::PushLocal(n) if n == name) {
+                return false;
+            }
+            matches!(
+                parts.get(j + 1),
+                Some(
+                    Part::ReturnInteger
+                        | Part::ReturnVoid
+                        | Part::StoreLocal(_)
+                        | Part::SetStructField { .. }
+                        | Part::Call(_, _)
+                        | Part::CallMethod { .. }
+                        | Part::AllocateSlice
+                        | Part::ResizeArray
+                )
+            )
+        });
+        if !escapes {
+            out.insert(i);
+        }
+    }
+    out
+}
+
+fn find_active_regions(parts: &[Part], stack_arrays: &std::collections::HashSet<usize>) -> std::collections::HashSet<u32> {
+    let mut active = std::collections::HashSet::new();
+    let mut stack: Vec<u32> = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        match p {
+            Part::RegionEnter(r) => stack.push(*r),
+            Part::RegionExit(r) => {
+                if let Some(pos) = stack.iter().rposition(|&x| x == *r) {
+                    stack.remove(pos);
+                }
+            }
+            Part::CreateArray { .. } if !stack_arrays.contains(&i) => {
+                active.extend(stack.iter().copied());
+            }
+            Part::RegionAlloc { region, .. } => {
+                active.insert(*region);
+            }
+            _ => {}
+        }
+    }
+    active
 }

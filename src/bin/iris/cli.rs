@@ -21,6 +21,7 @@ pub(crate) struct IrisCli {
 pub(crate) enum Command {
     Build(BuildCmd),
     Run(RunCmd),
+    Check(CheckCmd),
     Lang(LangCmd),
 }
 
@@ -120,6 +121,17 @@ impl FromStr for TargetKind {
             "cpu" => Ok(Self::Cpu),
             "gpu" => Ok(Self::Gpu),
             _ => Err(format!("unknown target '{s}', expected: native, vm, cpu, gpu")),
+        }
+    }
+}
+
+impl fmt::Display for TargetKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Native => write!(f, "native"),
+            Self::Vm => write!(f, "vm"),
+            Self::Cpu => write!(f, "cpu"),
+            Self::Gpu => write!(f, "gpu"),
         }
     }
 }
@@ -245,10 +257,9 @@ pub(crate) struct RunCmd {
 
     #[argh(
         option,
-        default = "TargetKind::Native",
-        description = "execution target: native, vm, cpu, gpu (default: native)"
+        description = "execution target: native, vm, cpu, gpu (default: native for .paper, plugin default otherwise)"
     )]
-    pub(crate) target: TargetKind,
+    pub(crate) target: Option<TargetKind>,
 
     #[argh(
         option,
@@ -260,6 +271,13 @@ pub(crate) struct RunCmd {
 
     #[argh(switch, short = 'q', description = "quiet mode, suppress execution status logs")]
     pub(crate) quiet: bool,
+}
+
+#[derive(FromArgs, PartialEq, Eq, Debug)]
+#[argh(subcommand, name = "check", description = "parse and check a source file")]
+pub(crate) struct CheckCmd {
+    #[argh(positional, description = "path to input source file")]
+    pub(crate) input: PathBuf,
 }
 
 #[derive(FromArgs, PartialEq, Eq, Debug)]

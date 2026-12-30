@@ -1,4 +1,5 @@
 mod build_cmd;
+mod check_cmd;
 mod cli;
 mod lang;
 mod run_cmd;
@@ -6,6 +7,7 @@ mod style;
 
 use argh::FromArgs;
 use build_cmd::execute_build;
+use check_cmd::execute_check;
 use cli::{Command, IrisCli};
 use lang::execute_lang;
 use run_cmd::execute_run;
@@ -19,9 +21,15 @@ fn main() {
 
     let cmd_name = args.first().map(|s| s.as_str()).unwrap_or("iris");
 
-    let normalized_args: Vec<String> = args
+    let tail = &args[1..];
+    let (cli_tail, extra_args) = if let Some(sep) = tail.iter().position(|a| a == "--") {
+        (&tail[..sep], &tail[sep + 1..])
+    } else {
+        (tail, &[][..])
+    };
+
+    let normalized_args: Vec<String> = cli_tail
         .iter()
-        .skip(1)
         .map(|arg| {
             if arg == "-h" {
                 "--help".to_string()
@@ -52,8 +60,9 @@ fn main() {
     }
 
     let res = match cli.command {
-        Some(Command::Build(build)) => execute_build(build),
-        Some(Command::Run(run)) => execute_run(run),
+        Some(Command::Build(build)) => execute_build(build, extra_args),
+        Some(Command::Run(run)) => execute_run(run, extra_args),
+        Some(Command::Check(check)) => execute_check(check, extra_args),
         Some(Command::Lang(lang)) => execute_lang(lang),
         None => {
             println!(
@@ -67,12 +76,14 @@ fn main() {
                 style::cyan("iris")
             );
             println!(
-                "{}:\n  {}    {}\n  {}      {}\n  {}     {}\n",
+                "{}:\n  {}    {}\n  {}      {}\n  {}    {}\n  {}     {}\n",
                 style::bold("Commands"),
                 style::green("build"),
                 style::dim("compile Iris program to native targets"),
                 style::green("run"),
                 style::dim("execute Iris program"),
+                style::green("check"),
+                style::dim("parse and check a source file"),
                 style::green("lang"),
                 style::dim("manage custom language frontends")
             );
