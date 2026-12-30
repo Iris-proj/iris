@@ -1548,7 +1548,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     let _ = builder.build_fence(Self::map_atomic_ordering(ordering), false, "afence");
                 },
                 Part::Call(name, args) | Part::CallStd { name, args } => {
-                    if let Some(handled) = self.emit_rono_str_intrinsic(&name, &builder, function, &mut val_stack, ptr_type) {
+                    if let Some(handled) = self.emit_iris_builtin_intrinsic(&name, &builder, function, &mut val_stack, ptr_type) {
                         if handled {
                             continue;
                         }
@@ -1758,7 +1758,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
         Some(function)
     }
 
-    fn emit_rono_str_intrinsic(
+    fn emit_iris_builtin_intrinsic(
         &self,
         name: &str,
         builder: &inkwell::builder::Builder<'ctx>,
@@ -1792,7 +1792,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
         };
 
         match name {
-            "__rono_str_new" => {
+            "__iris_str_new" => {
                 let src_int = val_stack.pop_str().or_else(|| val_stack.pop_int()).unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let src_ptr = builder.build_int_to_ptr(src_int, ptr_type, "s_src").unwrap();
                 let slen = builder.build_call(strlen_fn(), &[src_ptr.into()], "s_len").unwrap().try_as_basic_value().basic().unwrap().into_int_value();
@@ -1813,14 +1813,14 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 val_stack.push_int(hdr_int);
                 Some(true)
             }
-            "__rono_str_len" => {
+            "__iris_str_len" => {
                 let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
                 let len = builder.build_load(self.i64_type, hdr_ptr, "s_len").unwrap().into_int_value();
                 val_stack.push_int(len);
                 Some(true)
             }
-            "__rono_str_get" => {
+            "__iris_str_get" => {
                 let idx = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
@@ -1832,7 +1832,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 val_stack.push_int(ch64);
                 Some(true)
             }
-            "__rono_str_push_char" => {
+            "__iris_str_push_char" => {
                 let ch = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
@@ -1867,7 +1867,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 builder.build_store(hdr_ptr, new_len).ok();
                 Some(true)
             }
-            "__rono_str_push_str" => {
+            "__iris_str_push_str" => {
                 let src_int = val_stack.pop_str().or_else(|| val_stack.pop_int()).unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let src_ptr = builder.build_int_to_ptr(src_int, ptr_type, "s_src").unwrap();
@@ -1900,7 +1900,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 builder.build_store(hdr_ptr, new_len).ok();
                 Some(true)
             }
-            "__rono_str_pop" => {
+            "__iris_str_pop" => {
                 let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
                 let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
@@ -1926,7 +1926,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 val_stack.push_int(out);
                 Some(true)
             }
-            "__rono_str_clear" => {
+            "__iris_str_clear" => {
                 let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
                 let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
@@ -1935,13 +1935,48 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 builder.build_store(hdr_ptr, self.i64_type.const_int(0, false)).ok();
                 Some(true)
             }
-            "__rono_str_as_ptr" => {
+            "__iris_str_as_ptr" => {
                 let hdr_int = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                 let hdr_ptr = builder.build_int_to_ptr(hdr_int, ptr_type, "s_hdr").unwrap();
                 let data_slot = unsafe { builder.build_gep(self.i64_type, hdr_ptr, &[self.i64_type.const_int(2, false)], "s_dat_p").unwrap() };
                 let data_ptr = builder.build_load(ptr_type, data_slot, "s_data").unwrap().into_pointer_value();
                 let p_int = builder.build_ptr_to_int(data_ptr, self.i64_type, "s_p_int").unwrap();
                 val_stack.push_str(p_int);
+                Some(true)
+            }
+            "__iris_print" => {
+                let printf_fn = self.module.get_function("printf").unwrap_or_else(|| {
+                    self.module.add_function("printf", self.i32_type.fn_type(&[ptr_type.into()], true), None)
+                });
+                if let Some(sval) = val_stack.pop_str() {
+                    let fmt = builder.build_global_string_ptr("%s", "fmt_s").unwrap();
+                    let ptr = builder.build_int_to_ptr(sval, ptr_type, "str_ptr").unwrap();
+                    let _ = builder.build_call(printf_fn, &[fmt.as_pointer_value().into(), ptr.into()], "printf_call");
+                } else if let Some(fval) = val_stack.pop_float() {
+                    let fmt = builder.build_global_string_ptr("%g", "fmt_f").unwrap();
+                    let fval_f64 = if fval.get_type() == self.f64_type {
+                        fval
+                    } else {
+                        builder.build_float_ext(fval, self.f64_type, "ext_f64").unwrap()
+                    };
+                    let _ = builder.build_call(printf_fn, &[fmt.as_pointer_value().into(), fval_f64.into()], "printf_call");
+                } else if let Some(val) = val_stack.pop_int() {
+                    if val.get_type() == self.bool_type {
+                        let fmt = builder.build_global_string_ptr("%s", "fmt_b").unwrap();
+                        let true_str = builder.build_global_string_ptr("true", "str_true").unwrap();
+                        let false_str = builder.build_global_string_ptr("false", "str_false").unwrap();
+                        let selected = builder.build_select(val, true_str.as_pointer_value(), false_str.as_pointer_value(), "bool_str").unwrap();
+                        let _ = builder.build_call(printf_fn, &[fmt.as_pointer_value().into(), selected.into()], "printf_call");
+                    } else {
+                        let fmt = builder.build_global_string_ptr("%ld", "fmt_i64_no_nl").unwrap();
+                        let val_i64 = if val.get_type() == self.i64_type {
+                            val
+                        } else {
+                            builder.build_int_s_extend(val, self.i64_type, "ext_i64").unwrap()
+                        };
+                        let _ = builder.build_call(printf_fn, &[fmt.as_pointer_value().into(), val_i64.into()], "printf_call");
+                    }
+                }
                 Some(true)
             }
             _ => None,
