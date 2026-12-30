@@ -20,7 +20,7 @@ pub(crate) fn determine_output_path(input: &Path, output: Option<PathBuf>, forma
     }
 }
 
-pub(crate) fn execute_build(cmd: BuildCmd) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn execute_build(cmd: BuildCmd, extra_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(compiler_cmd) = find_custom_lang(&cmd.input) {
         let output_path = determine_output_path(&cmd.input, cmd.output.clone(), cmd.emit);
         let opt_str = match cmd.opt {
@@ -32,6 +32,7 @@ pub(crate) fn execute_build(cmd: BuildCmd) -> Result<(), Box<dyn std::error::Err
         let status = std::process::Command::new(&compiler_cmd)
             .args(["--build", "-O", opt_str, "-o"])
             .arg(&output_path)
+            .args(extra_args)
             .arg(&cmd.input)
             .status()?;
         if !status.success() {

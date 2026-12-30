@@ -5,11 +5,22 @@ use iris::builder::paper::Paper;
 use iris::data::bytecode::load_function;
 use iris::vm::engine::IrisEngine;
 
-pub(crate) fn execute_run(cmd: RunCmd) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn execute_run(cmd: RunCmd, extra_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(compiler_cmd) = find_custom_lang(&cmd.input) {
-        let status = std::process::Command::new(&compiler_cmd)
-            .arg(&cmd.input)
-            .status()?;
+        let mut proc = std::process::Command::new(&compiler_cmd);
+        if cmd.target.is_none() && extra_args.is_empty() {
+            proc.arg(&cmd.input);
+        } else {
+            proc.arg("--run");
+            if let Some(target) = cmd.target {
+                proc.args(["--target", &target.to_string()]);
+            }
+            if cmd.quiet {
+                proc.arg("-q");
+            }
+            proc.args(extra_args).arg(&cmd.input);
+        }
+        let status = proc.status()?;
         if !status.success() {
             return Err(format!("Custom language runner '{}' failed with status {:?}", compiler_cmd, status.code()).into());
         }
@@ -36,7 +47,8 @@ pub(crate) fn execute_run(cmd: RunCmd) -> Result<(), Box<dyn std::error::Error>>
 
     let opt_level = cmd.opt.into();
 
-    match cmd.target {
+    let target = cmd.target.unwrap_or(TargetKind::Native);
+    match target {
         TargetKind::Native => {
             let code = paper.run_native_inherit(opt_level)?;
             if !cmd.quiet || code != 0 {
