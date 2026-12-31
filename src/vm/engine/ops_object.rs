@@ -111,7 +111,6 @@ impl IrisEngine {
         Ok(())
     }
 
-
     pub(super) fn handle_get_array_length(&mut self) -> Result<(), EngineError> {
         let array_val = self.pop_stack()?;
         if let Value::Array(arr) = array_val {
@@ -588,7 +587,6 @@ impl IrisEngine {
         Ok(())
     }
 
-
     pub(super) fn handle_alloc_stack_struct(&mut self) -> Result<(), EngineError> {
         let size = self.read_u16()? as usize;
         let alloc_size = size.max(16);
@@ -786,6 +784,11 @@ impl IrisEngine {
                 Value::SmallStr { len, data } => {
                     std::str::from_utf8(&data[..*len as usize]).ok().map(|s| s.to_string())
                 }
+                Value::RawMemory(mem) => {
+                    let bytes = mem.borrow();
+                    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                    std::str::from_utf8(&bytes[..end]).ok().map(|s| s.to_string())
+                }
                 _ => None,
             }
         };
@@ -802,13 +805,71 @@ impl IrisEngine {
                             print!("{:?}", v);
                         }
                     }
+                    Value::RawMemory(mem) => {
+                        let bytes = mem.borrow();
+                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                        print!("{}", String::from_utf8_lossy(&bytes[..end]));
+                    }
                     Value::I64(n) => print!("{}", n),
                     Value::F64(f) => print!("{}", f),
                     Value::Bool(b) => print!("{}", b),
                     other => print!("{:?}", other),
                 }
             }
-            "__iris_str_len" if arg_count >= 1 => {
+            "__iris_str_new" => {
+                let v = self.pop_stack()?;
+                for _ in 1..arg_count { let _ = self.pop_stack(); }
+                let s = val_to_str(&v).unwrap_or_default();
+                self.stack.push(Value::RawMemory(Rc::new(RefCell::new(s.into_bytes()))));
+            }
+            "__iris_str_push_str" => {
+                let rhs = self.pop_stack()?;
+                let base = self.pop_stack()?;
+                for _ in 2..arg_count { let _ = self.pop_stack(); }
+                let append = val_to_str(&rhs).unwrap_or_default();
+                if let Value::RawMemory(mem) = base {
+                    mem.borrow_mut().extend_from_slice(append.as_bytes());
+                }
+            }
+            "__iris_str_push_char" => {
+                let ch = self.pop_stack()?;
+                let base = self.pop_stack()?;
+                for _ in 2..arg_count { let _ = self.pop_stack(); }
+                let byte = match ch {
+                    Value::U8(b) => b,
+                    Value::I8(b) => b as u8,
+                    Value::I32(n) => n as u8,
+                    Value::I64(n) => n as u8,
+                    _ => 0,
+                };
+                if let Value::RawMemory(mem) = base {
+                    mem.borrow_mut().push(byte);
+                }
+            }
+            "__iris_str_pop" => {
+                let base = self.pop_stack()?;
+                for _ in 1..arg_count { let _ = self.pop_stack(); }
+                let popped = if let Value::RawMemory(mem) = base {
+                    mem.borrow_mut().pop().unwrap_or(0)
+                } else {
+                    0
+                };
+                self.stack.push(Value::I64(popped as i64));
+            }
+            "__iris_str_clear" => {
+                let base = self.pop_stack()?;
+                for _ in 1..arg_count { let _ = self.pop_stack(); }
+                if let Value::RawMemory(mem) = base {
+                    mem.borrow_mut().clear();
+                }
+            }
+            "__iris_str_as_ptr" => {
+                let base = self.pop_stack()?;
+                for _ in 1..arg_count { let _ = self.pop_stack(); }
+                let s = val_to_str(&base).unwrap_or_default();
+                self.stack.push(Value::Str(Rc::new(s)));
+            }
+            "__iris_str_len" => {
                 let v = self.pop_stack()?;
                 for _ in 1..arg_count { let _ = self.pop_stack(); }
                 let len = val_to_str(&v).map(|s| s.len() as i64).unwrap_or(0);

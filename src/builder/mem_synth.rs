@@ -203,8 +203,7 @@ fn collect_and_classify_allocs(parts: &[Part]) -> Vec<AllocSite> {
                             parts.get(j + 1),
                             Some(Part::SetStructField { .. }) | Some(Part::StorePtr(_))
                         ) {
-                            
-                            
+
                             escape = EscapeKind::Escaping;
                         }
                     }

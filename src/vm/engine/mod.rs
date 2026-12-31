@@ -306,7 +306,6 @@ impl IrisEngine {
         self.frames.last().ok_or(EngineError::NoActiveCallFrame)
     }
 
-
     pub fn pop_stack(&mut self) -> Result<Value, EngineError> {
         self.stack.pop().ok_or(EngineError::StackUnderflow)
     }
@@ -318,7 +317,6 @@ impl IrisEngine {
             Err(EngineError::StackUnderflow)
         }
     }
-
 
     pub fn get_global(&self, index: usize) -> Result<Value, EngineError> {
         self.globals.get(index).cloned().ok_or(EngineError::UndefinedVariable(format!("Global variable at index {} not found", index)))

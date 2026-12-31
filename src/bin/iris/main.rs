@@ -2,6 +2,8 @@ mod build_cmd;
 mod check_cmd;
 mod cli;
 mod lang;
+mod manifest;
+mod new_cmd;
 mod run_cmd;
 mod style;
 
@@ -10,6 +12,7 @@ use build_cmd::execute_build;
 use check_cmd::execute_check;
 use cli::{Command, IrisCli};
 use lang::execute_lang;
+use new_cmd::execute_new;
 use run_cmd::execute_run;
 
 fn main() {
@@ -63,6 +66,7 @@ fn main() {
         Some(Command::Build(build)) => execute_build(build, extra_args),
         Some(Command::Run(run)) => execute_run(run, extra_args),
         Some(Command::Check(check)) => execute_check(check, extra_args),
+        Some(Command::New(new_cmd)) => execute_new(new_cmd),
         Some(Command::Lang(lang)) => execute_lang(lang),
         None => {
             println!(
@@ -76,7 +80,7 @@ fn main() {
                 style::cyan("iris")
             );
             println!(
-                "{}:\n  {}    {}\n  {}      {}\n  {}    {}\n  {}     {}\n",
+                "{}:\n  {}    {}\n  {}      {}\n  {}    {}\n  {}      {}\n  {}     {}\n",
                 style::bold("Commands"),
                 style::green("build"),
                 style::dim("compile Iris program to native targets"),
@@ -84,6 +88,8 @@ fn main() {
                 style::dim("execute Iris program"),
                 style::green("check"),
                 style::dim("parse and check a source file"),
+                style::green("new"),
+                style::dim("create a new Iris project with iris.toml"),
                 style::green("lang"),
                 style::dim("manage custom language frontends")
             );

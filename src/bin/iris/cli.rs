@@ -22,6 +22,7 @@ pub(crate) enum Command {
     Build(BuildCmd),
     Run(RunCmd),
     Check(CheckCmd),
+    New(NewCmd),
     Lang(LangCmd),
 }
 
@@ -203,8 +204,8 @@ impl From<CodeModelKind> for CodeModel {
 #[derive(FromArgs, PartialEq, Eq, Debug)]
 #[argh(subcommand, name = "build", description = "compile Iris program to native targets")]
 pub(crate) struct BuildCmd {
-    #[argh(positional, description = "path to input .paper file")]
-    pub(crate) input: PathBuf,
+    #[argh(positional, description = "path to input .paper file (defaults to iris.toml entry)")]
+    pub(crate) input: Option<PathBuf>,
 
     #[argh(option, short = 'o', description = "output file path")]
     pub(crate) output: Option<PathBuf>,
@@ -252,8 +253,8 @@ pub(crate) struct BuildCmd {
 #[derive(FromArgs, PartialEq, Eq, Debug)]
 #[argh(subcommand, name = "run", description = "execute Iris program")]
 pub(crate) struct RunCmd {
-    #[argh(positional, description = "path to input file (.paper or .ic)")]
-    pub(crate) input: PathBuf,
+    #[argh(positional, description = "path to input file (.paper or .ic; defaults to iris.toml entry)")]
+    pub(crate) input: Option<PathBuf>,
 
     #[argh(
         option,
@@ -276,8 +277,18 @@ pub(crate) struct RunCmd {
 #[derive(FromArgs, PartialEq, Eq, Debug)]
 #[argh(subcommand, name = "check", description = "parse and check a source file")]
 pub(crate) struct CheckCmd {
-    #[argh(positional, description = "path to input source file")]
-    pub(crate) input: PathBuf,
+    #[argh(positional, description = "path to input source file (defaults to iris.toml entry)")]
+    pub(crate) input: Option<PathBuf>,
+}
+
+#[derive(FromArgs, PartialEq, Eq, Debug)]
+#[argh(subcommand, name = "new", description = "create a new Iris project with iris.toml")]
+pub(crate) struct NewCmd {
+    #[argh(positional, description = "project directory name")]
+    pub(crate) name: String,
+
+    #[argh(option, short = 't', description = "project template name")]
+    pub(crate) template: Option<String>,
 }
 
 #[derive(FromArgs, PartialEq, Eq, Debug)]

@@ -564,7 +564,6 @@ impl IrisEngine {
         }
     }
 
-
     pub(super) fn handle_add_int32(&mut self) -> Result<(), EngineError> {
         let b = self.pop_stack()?;
         let a = self.pop_stack()?;
@@ -869,7 +868,6 @@ impl IrisEngine {
         Ok(())
     }
 
-
     pub(super) fn handle_add_generic(&mut self) -> Result<(), EngineError> {
         let rhs = self.pop_stack()?;
         let lhs = self.pop_stack()?;
@@ -884,7 +882,6 @@ impl IrisEngine {
         }
         Ok(())
     }
-
 
     pub(super) fn handle_add_int8(&mut self) -> Result<(), EngineError> {
         let rhs = self.pop_stack()?;
