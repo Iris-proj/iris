@@ -1,13 +1,44 @@
 use crate::cli::{OptLevel, RunCmd, TargetKind};
 use crate::lang::find_custom_lang;
+use crate::manifest::IrisManifest;
 use crate::style;
 use iris::builder::paper::Paper;
 use iris::data::bytecode::load_function;
 use iris::vm::engine::IrisEngine;
 
 pub(crate) fn execute_run(cmd: RunCmd, extra_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(compiler_cmd) = find_custom_lang(&cmd.input) {
-        let opt_str = match cmd.opt {
+    let cwd = std::env::current_dir()?;
+    let discovered = match &cmd.input {
+        Some(p) => IrisManifest::discover(p)?,
+        None => IrisManifest::discover(&cwd)?,
+    };
+    let manifest_pair = discovered.as_ref();
+    let input = match cmd.input.clone() {
+        Some(p) => p,
+        None => {
+            let (mpath, manifest) = manifest_pair
+                .ok_or("no input file provided and no iris.toml found")?;
+            manifest
+                .resolve_entry(mpath)
+                .ok_or("iris.toml is missing [package].entry")?
+        }
+    };
+    let opt = if cmd.opt == OptLevel::Default {
+        manifest_pair
+            .and_then(|(_, m)| m.build.opt_level.as_deref())
+            .and_then(|s| s.parse::<OptLevel>().ok())
+            .unwrap_or(cmd.opt)
+    } else {
+        cmd.opt
+    };
+    let target_opt = cmd.target.or_else(|| {
+        manifest_pair
+            .and_then(|(_, m)| m.build.target.as_deref())
+            .and_then(|s| s.parse::<TargetKind>().ok())
+    });
+
+    if let Some(compiler_cmd) = find_custom_lang(&input) {
+        let opt_str = match opt {
             OptLevel::None => "0",
             OptLevel::Less => "1",
             OptLevel::Default => "2",
@@ -15,13 +46,16 @@ pub(crate) fn execute_run(cmd: RunCmd, extra_args: &[String]) -> Result<(), Box<
         };
         let mut proc = std::process::Command::new(&compiler_cmd);
         proc.args(["--run", "-O", opt_str]);
-        if let Some(target) = cmd.target {
+        if let Some(target) = target_opt {
             proc.args(["--target", &target.to_string()]);
+        }
+        if manifest_pair.and_then(|(_, m)| m.debug.warn_perf) == Some(true) {
+            proc.arg("--warn-perf");
         }
         if cmd.quiet {
             proc.arg("-q");
         }
-        proc.args(extra_args).arg(&cmd.input);
+        proc.args(extra_args).arg(&input);
         let status = proc.status()?;
         if !status.success() {
             return Err(format!("Custom language runner '{}' failed with status {:?}", compiler_cmd, status.code()).into());
@@ -29,9 +63,9 @@ pub(crate) fn execute_run(cmd: RunCmd, extra_args: &[String]) -> Result<(), Box<
         return Ok(());
     }
 
-    if cmd.input.extension().and_then(|s| s.to_str()) == Some("ic") {
+    if input.extension().and_then(|s| s.to_str()) == Some("ic") {
         let func = load_function(
-            cmd.input
+            input
                 .to_str()
                 .ok_or("Invalid non-UTF8 input path string")?,
         )?;
@@ -44,12 +78,12 @@ pub(crate) fn execute_run(cmd: RunCmd, extra_args: &[String]) -> Result<(), Box<
         return Ok(());
     }
 
-    let paper = Paper::load_binary(&cmd.input)
-        .map_err(|e| format!("Failed to load Paper file from {:?}: {}", cmd.input, e))?;
+    let paper = Paper::load_binary(&input)
+        .map_err(|e| format!("Failed to load Paper file from {:?}: {}", input, e))?;
 
-    let opt_level = cmd.opt.into();
+    let opt_level = opt.into();
 
-    let target = cmd.target.unwrap_or(TargetKind::Native);
+    let target = target_opt.unwrap_or(TargetKind::Native);
     match target {
         TargetKind::Native => {
             let code = paper.run_native_inherit(opt_level)?;

@@ -2813,9 +2813,6 @@ void __iris_std_table_sort(uint64_t tbl_ptr) {
     }
 }
 
-
-
-
 #include <pthread.h>
 
 #define IRIS_OWN_FLAG_ACYCLIC       (1u << 0)
@@ -3213,9 +3210,6 @@ uint64_t __iris_std_weak_load(uint64_t weak_ptr) {
     IrisWeakSlot *slot = (IrisWeakSlot *)(uintptr_t)weak_ptr;
     return slot->target;
 }
-
-
-
 
 size_t __iris_std_collect_cycles(void) {
     IrisTlsMem *tls = iris_get_tls();

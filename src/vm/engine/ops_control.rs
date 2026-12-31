@@ -116,7 +116,6 @@ impl IrisEngine {
         Err(EngineError::InvalidOperand("UnwindStack is not implemented".to_string()))
     }
 
-
     pub(super) fn handle_unconditional_jump(&mut self) -> Result<(), EngineError> {
         let offset = self.read_u16()? as usize;
         let frame = self.current_frame_mut()?;
@@ -170,7 +169,6 @@ impl IrisEngine {
         }
         Ok(())
     }
-
 
     pub(super) fn handle_throw_exception(&mut self) -> Result<(), EngineError> {
         let exception = self.pop_stack()?;

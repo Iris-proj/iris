@@ -260,6 +260,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
         let mut local_is_float: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         let mut local_is_bool: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         let mut local_is_str: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut struct_str_fields: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
         let mut try_targets: Vec<String> = Vec::new();
 
         let ptr_type = self.context.ptr_type(AddressSpace::from(0));
@@ -791,7 +792,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                         entry_alloca(self.i64_type.into(), &name)
                     });
                     let loaded = builder.build_load(self.i64_type, *alloca, "loc_load").unwrap().into_int_value();
-                    if !name.starts_with("__") && local_is_str.get(&name) == Some(&true) {
+                    if local_is_str.get(&name) == Some(&true) {
                         val_stack.push_str(loaded);
                     } else if local_is_float.get(&name) == Some(&true) {
                         let fval = builder.build_bit_cast(loaded, self.f64_type, "loc_load_f").unwrap().into_float_value();
@@ -811,7 +812,7 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                         entry_alloca(self.i64_type.into(), "loc")
                     });
                     if let Some(sval) = val_stack.pop_str() {
-                        local_is_str.insert(name.clone(), !name.starts_with("__"));
+                        local_is_str.insert(name.clone(), true);
                         local_is_float.insert(name.clone(), false);
                         local_is_bool.insert(name.clone(), false);
                         builder.build_store(*alloca, sval).unwrap();
@@ -984,25 +985,44 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                     };
                     builder.build_store(elem_ptr, v64).ok();
                 },
-                Part::GetStructField { offset, size, .. } => {
+                Part::GetStructField { struct_name, offset, size, .. } => {
                     let base = val_stack.pop_int().unwrap_or_else(|| self.i64_type.const_int(0, false));
                     let base_ptr = builder.build_int_to_ptr(base, self.context.ptr_type(AddressSpace::from(0)), "base_ptr").unwrap();
                     let offset_val = self.i64_type.const_int(offset as u64, false);
                     let field_ptr = unsafe { builder.build_in_bounds_gep(self.i8_type, base_ptr, &[offset_val], "gep").unwrap() };
-                    let ty = match size {
-                        Size::S8 => self.i8_type,
-                        Size::S16 => self.i16_type,
-                        Size::S32 => self.i32_type,
-                        _ => self.i64_type,
+                    let is_str = struct_str_fields.contains(&(struct_name.clone(), offset));
+                    let ty = if is_str {
+                        self.i64_type
+                    } else {
+                        match size {
+                            Size::S8 => self.i8_type,
+                            Size::S16 => self.i16_type,
+                            Size::S32 => self.i32_type,
+                            _ => self.i64_type,
+                        }
                     };
                     let loaded = builder.build_load(ty, field_ptr, "fld").unwrap();
                     if let Some(inst) = loaded.as_instruction_value() {
                         let _ = inst.set_metadata(alias_scope_list, alias_scope_kind);
                     }
-                    val_stack.push_int(loaded.into_int_value());
+                    if is_str {
+                        val_stack.push_str(loaded.into_int_value());
+                    } else {
+                        val_stack.push_int(loaded.into_int_value());
+                    }
                 },
-                Part::SetStructField { offset, .. } => {
-                    if let Some(val) = val_stack.pop_int() {
+                Part::SetStructField { struct_name, offset, .. } => {
+                    if let Some(sval) = val_stack.pop_str() {
+                        struct_str_fields.insert((struct_name.clone(), offset));
+                        if let Some(base) = val_stack.ints.last().cloned() {
+                            let base_ptr = builder.build_int_to_ptr(base, self.context.ptr_type(AddressSpace::from(0)), "base_ptr").unwrap();
+                            let offset_val = self.i64_type.const_int(offset as u64, false);
+                            let field_ptr = unsafe { builder.build_gep(self.i8_type, base_ptr, &[offset_val], "gep").unwrap() };
+                            if let Ok(store_inst) = builder.build_store(field_ptr, sval) {
+                                let _ = store_inst.set_metadata(alias_scope_list, alias_scope_kind);
+                            }
+                        }
+                    } else if let Some(val) = val_stack.pop_int() {
                         if let Some(base) = val_stack.ints.last().cloned() {
                             let base_ptr = builder.build_int_to_ptr(base, self.context.ptr_type(AddressSpace::from(0)), "base_ptr").unwrap();
                             let offset_val = self.i64_type.const_int(offset as u64, false);
@@ -1865,6 +1885,31 @@ impl<'ctx> RuntimeFunctionCompiler<'ctx> {
                 let nul_p = unsafe { builder.build_gep(self.i8_type, data_ptr, &[new_len], "s_nul").unwrap() };
                 builder.build_store(nul_p, self.i8_type.const_int(0, false)).ok();
                 builder.build_store(hdr_ptr, new_len).ok();
+                Some(true)
+            }
+            "__iris_str_concat" => {
+                let rhs_int = val_stack.pop_str().or_else(|| val_stack.pop_int()).unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let lhs_int = val_stack.pop_str().or_else(|| val_stack.pop_int()).unwrap_or_else(|| self.i64_type.const_int(0, false));
+                let lhs_ptr = builder.build_int_to_ptr(lhs_int, ptr_type, "sc_l").unwrap();
+                let rhs_ptr = builder.build_int_to_ptr(rhs_int, ptr_type, "sc_r").unwrap();
+                let l_len = builder.build_call(strlen_fn(), &[lhs_ptr.into()], "sc_llen").unwrap().try_as_basic_value().basic().unwrap().into_int_value();
+                let r_len = builder.build_call(strlen_fn(), &[rhs_ptr.into()], "sc_rlen").unwrap().try_as_basic_value().basic().unwrap().into_int_value();
+                let total = builder.build_int_add(l_len, r_len, "sc_tot").unwrap();
+                let alloc_sz = builder.build_int_add(total, self.i64_type.const_int(1, false), "sc_asz").unwrap();
+                let malloc_fn = self.module.get_function("malloc").unwrap_or_else(|| {
+                    self.module.add_function("malloc", ptr_type.fn_type(&[self.i64_type.into()], false), None)
+                });
+                let buf = builder.build_call(malloc_fn, &[alloc_sz.into()], "sc_buf").unwrap().try_as_basic_value().basic().unwrap().into_pointer_value();
+                let memcpy_fn = self.module.get_function("memcpy").unwrap_or_else(|| {
+                    self.module.add_function("memcpy", ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), self.i64_type.into()], false), None)
+                });
+                builder.build_call(memcpy_fn, &[buf.into(), lhs_ptr.into(), l_len.into()], "sc_cp1").ok();
+                let dst2 = unsafe { builder.build_gep(self.i8_type, buf, &[l_len], "sc_dst2").unwrap() };
+                builder.build_call(memcpy_fn, &[dst2.into(), rhs_ptr.into(), r_len.into()], "sc_cp2").ok();
+                let nul_p = unsafe { builder.build_gep(self.i8_type, buf, &[total], "sc_nul").unwrap() };
+                builder.build_store(nul_p, self.i8_type.const_int(0, false)).ok();
+                let res_int = builder.build_ptr_to_int(buf, self.i64_type, "sc_int").unwrap();
+                val_stack.push_str(res_int);
                 Some(true)
             }
             "__iris_str_push_str" => {

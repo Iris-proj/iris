@@ -79,7 +79,6 @@ impl IrisEngine {
         Ok(())
     }
 
-
     pub(super) fn handle_print_top_of_stack(&mut self) -> Result<(), EngineError> {
         let val = self.pop_stack()?;
         crate::vm::gpu::print_vm_value(&val);
