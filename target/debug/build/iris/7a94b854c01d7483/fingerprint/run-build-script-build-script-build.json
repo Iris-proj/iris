@@ -1,1 +1,0 @@
-{"rustc":11801783704926852642,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[14063833491128859455,"build_script_build",false,2245796073160690299]],"local":[{"RerunIfChanged":{"output":"debug/build/iris/7a94b854c01d7483/run/stdout","paths":["src/iris_std/iris_std.c","src/iris_std/iris_std.h"]}}],"rustflags":[],"config":0,"compile_kind":0}
